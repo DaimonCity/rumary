@@ -2,12 +2,12 @@ use crate::api_client::{ApiClient, ApiError, LoginStep};
 use crate::app::AppState;
 use crate::i18n::Translator;
 use crate::sync::{self, SyncError, SyncReport};
+use rumary_dto::domain::api::Loader;
+use rumary_dto::domain::api::value_object::version::Version;
 use rumary_dto::dto::api::response::{GetConfigurationResponse, GetInstanceResponse};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use uuid::Uuid;
-
-const VANILLA_LOADER: &str = "vanilla";
 
 /// Результаты фоновых запросов к API, их разбирает поток интерфейса.
 pub enum BuildEvent {
@@ -27,6 +27,7 @@ pub enum BuildEvent {
 pub struct Launch {
     pub version: String,
     pub loader: String,
+    pub loader_version: Option<String>,
     pub game_dir: PathBuf,
 }
 
@@ -135,7 +136,7 @@ impl AppState {
 
     /// Синхронизирует выбранную конфигурацию и при `launch` запускает игру.
     pub(crate) fn sync_build(&mut self, launch: bool) {
-        if self.syncing {
+        if self.syncing || self.launching {
             return;
         }
         let (Some(instance), Some(configuration)) =
@@ -147,6 +148,7 @@ impl AppState {
         let configuration_id = configuration.id;
         let instance_dir = instance.dir_name.clone();
         let (version, loader) = (instance.version.clone(), instance.loader.clone());
+        let loader_version = instance.loader_version.clone();
         let root_path = self.config.root_path.clone();
 
         self.syncing = true;
@@ -168,7 +170,7 @@ impl AppState {
             let event = match run.await {
                 Ok((report, game_dir)) => BuildEvent::Synced {
                     report,
-                    launch: launch.then_some(Launch { version, loader, game_dir }),
+                    launch: launch.then_some(Launch { version, loader, loader_version, game_dir }),
                 },
                 Err(err) => BuildEvent::SyncFailed(err),
             };
@@ -261,17 +263,19 @@ impl AppState {
                     .t("build_ready")
                     .replace("{updated}", &report.updated.to_string())
                     .replace("{removed}", &report.removed.to_string());
-                match launch {
-                    Some(launch) if launch.loader == VANILLA_LOADER => {
-                        self.prelude_play(launch.version, Some(launch.game_dir));
+                if let Some(launch) = launch {
+                    match parse_loader(&launch.loader, launch.loader_version.as_deref()) {
+                        Some(loader) => {
+                            self.prelude_play(launch.version, loader, Some(launch.game_dir));
+                        }
+                        // Без загрузчика игра запустилась бы без модов сборки.
+                        None => {
+                            let version = launch.loader_version.unwrap_or_default();
+                            let loader = format!("{} {version}", launch.loader);
+                            let text = self.translator.t("loader_unsupported");
+                            self.status = text.replace("{loader}", loader.trim_end());
+                        }
                     }
-                    // Без загрузчика игра запустилась бы без модов сборки.
-                    Some(launch) => {
-                        let text = self.translator.t("loader_unsupported");
-                        self.status =
-                            format!("{} {}", self.status, text.replace("{loader}", &launch.loader));
-                    }
-                    None => {}
                 }
             }
             BuildEvent::SyncFailed(err) => {
@@ -292,6 +296,11 @@ impl AppState {
         }
         self.status = api_error_text(&self.translator, err);
     }
+}
+
+fn parse_loader(loader: &str, version: Option<&str>) -> Option<Loader> {
+    let version = version.map(|version| Version::try_from(version.to_string()));
+    Loader::from_string(loader.to_string(), version.transpose().ok()?).ok()
 }
 
 fn api_error_text(translator: &Translator, err: &ApiError) -> String {
