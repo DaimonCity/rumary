@@ -12,7 +12,7 @@ use rumary_dto::domain::perms::value_object::group::{GroupName, GroupWeight};
 use rumary_dto::domain::perms::value_object::node::{PermissionKey, SourcePriority};
 use rumary_dto::domain::perms::value_object::user::UserId as PermUserId;
 use rumary_dto::domain::perms::{
-    AccessGrant, AccessMode, ContextSet, GroupListQuery, GroupSummary, NodeHolderType, NodeValue,
+    AccessGrant, AccessMode, ContextSet, GroupListQuery, GroupSummary, HolderType, NodeHolderType, NodeValue,
     PermissionNode, ResourceRef, GroupSnapshot,
 };
 use rumary_perms::{
@@ -736,10 +736,11 @@ impl ResourceAclStore for PostgresRepo {
         resource: &ResourceRef,
         user_id: PermUserId,
         groups: &GroupSnapshot,
+        required: AccessMode,
     ) -> PermissionResult<bool> {
         // Шаг 1: личная запись — решает окончательно, allow или deny.
-        let personal: Option<(bool,)> = sqlx::query_as(
-            "SELECT value FROM resource_access \
+        let personal: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT value, can_write FROM resource_access \
              WHERE resource_type = $1 AND resource_id = $2 AND holder_type = 'user' AND holder_id = $3",
         )
             .bind(resource.resource_type().as_str())
@@ -748,22 +749,31 @@ impl ResourceAclStore for PostgresRepo {
             .fetch_optional(self.pool_ref())
             .await?;
 
-        if let Some((value,)) = personal {
-            return Ok(value);
+        if let Some((value, can_write)) = personal {
+            return Ok(value && (can_write || !required.can_write()));
         }
 
         // Шаг 2: любая подходящая group/min_weight запись с value=true.
+        // CASE, а не AND: Postgres не обещает порядок условий и мог бы
+        // привести к int имя группы.
         let row: Option<(i32,)> = sqlx::query_as(
             "SELECT 1 FROM resource_access \
              WHERE resource_type = $1 AND resource_id = $2 AND value = true \
-               AND ( (holder_type = 'group' AND holder_id = ANY($3)) \
-                  OR (holder_type = 'min_weight' AND holder_id::int <= $4) ) \
+               AND (can_write OR NOT $5) \
+               AND CASE holder_type \
+                     WHEN $6 THEN holder_id = ANY($3) \
+                     WHEN $7 THEN holder_id::int <= $4 \
+                     ELSE false \
+                   END \
              LIMIT 1",
         )
         .bind(resource.resource_type().as_str())
         .bind(resource.resource_id().as_str())
         .bind(groups.group_names())
         .bind(groups.max_weight().get())
+        .bind(required.can_write())
+        .bind(HolderType::Group.as_str())
+        .bind(HolderType::MinWeight.as_str())
         .fetch_optional(self.pool_ref())
         .await?;
 
@@ -785,6 +795,7 @@ impl ResourceAclStore for PostgresRepo {
         resource: &ResourceRef,
         user_id: PermUserId,
         groups: &GroupSnapshot,
+        required: AccessMode,
     ) -> PermissionResult<bool> {
         if self.has_personal_deny(resource, user_id).await? {
             return Ok(false);
@@ -798,6 +809,6 @@ impl ResourceAclStore for PostgresRepo {
             return Ok(true);
         }
 
-        self.is_allowed(resource, user_id, groups).await
+        self.is_allowed(resource, user_id, groups, required).await
     }
 }
