@@ -1,20 +1,25 @@
 use crate::app::AppState;
+use crate::launch::{self, BOOTSTRAP_JAR, LaunchPaths};
+use crate::loader;
+use crate::result::UtilResult;
 use crate::util;
 use crate::validation::ValidationService;
+use reqwest_middleware::ClientWithMiddleware;
+use rumary_dto::domain::api::Loader;
 use rumary_dto::domain::launcher::state::OsType;
 use rumary_dto::domain::launcher::{ChosenVersion, MinecraftLaunchArgs};
 use rumary_dto::mojang::dto::response::VersionManifest;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::Command;
 use std::rc::Rc;
 use std::sync::Arc;
 use uuid::Uuid;
 
 slint::include_modules!();
 
-const BOOTSTRAP_MAIN_CLASS: &str = "net.daimon.bootstrap.Main";
+/// Едет внутри лаунчера: рядом с игрой его больше некому положить.
+const BOOTSTRAP: &[u8] =
+    include_bytes!("../../../rumary-bootstrap-1.0-without-token.jar");
 
 impl AppState {
     fn set_language(&mut self, lang: &str) {
@@ -22,131 +27,40 @@ impl AppState {
     }
 
     /// Без `game_dir` игра использует общую папку версии.
-    pub(crate) fn prelude_play(&self, version: String, game_dir: Option<PathBuf>) {
-        let tx = self.channels.validation_service.0.clone();
-        let status = self.channels.status.0.clone();
+    pub(crate) fn prelude_play(
+        &mut self,
+        version: String,
+        loader: Loader,
+        game_dir: Option<PathBuf>,
+    ) {
+        if self.launching {
+            return;
+        }
+        self.launching = true;
+        self.status = util::t(&self.translator, "launching");
 
-        let client = self.reqwest_client.clone();
-        let root_path = self.config.root_path.clone();
-
-        self.rt.spawn(async move {
-            let service = match Self::get_version_url(&client, &version).await {
-                Ok(url) => ValidationService::new(&client, url, &root_path).await,
-                Err(err) => Err(err),
-            };
-            match service {
-                Ok(service) => {
-                    let _ = tx.send((service, game_dir));
-                }
-                Err(err) => {
-                    let _ = status.send(format!("Minecraft {version}: {err}"));
-                }
-            }
-        });
-    }
-
-    fn launch_game(&self, validation_service: ValidationService, build_dir: Option<PathBuf>) {
         let tx = self.channels.launch.0.clone();
-
+        let status = self.channels.status.0.clone();
+        let installing = util::t(&self.translator, "installing_loader")
+            .replace("{loader}", &loader::title(&loader));
+        let client = self.reqwest_client.clone();
         let root_path = self.config.root_path.clone();
         let os = self.os;
 
         self.rt.spawn(async move {
-            if validation_service
-                .validate_version()
-                .await
-                .unwrap_or_else(|e| {
-                    eprintln!("validate checking has found error: {e}");
-                    false
-                })
-            {
-                let version_json = validation_service.version_json.clone();
-                let version = version_json.id.clone();
-
-                let mut jars = Vec::new();
-                // jars.push("rumary-bootstrap-1.0.jar".into());
-                jars.push("rumary-bootstrap-1.0-without-token.jar".into());
-
-                let lib_path = util::get_libraries_path(&root_path, &version);
-                util::collect_jars(lib_path.as_path(), &mut jars);
-
-                let client_jar_path = util::minecraft_jar_path(&root_path, &version)
-                    .join("client.jar")
-                    .to_string_lossy()
-                    .to_string();
-
-                let sep = if os == OsType::Windows { ";" } else { ":" };
-
-                jars.push(client_jar_path);
-
-                let classpath = jars.join(sep);
-
-                let assets_path = util::assets_path(&root_path, &version);
-                util::verify_path(assets_path.as_path()).await.unwrap();
-
-                let assets_path = assets_path.as_path().to_string_lossy().to_string();
-
-                let game_dir =
-                    build_dir.unwrap_or_else(|| util::game_path(&root_path, &version));
-                util::verify_path(game_dir.as_path()).await.unwrap();
-
-                let game_dir = game_dir.as_path().to_string_lossy().to_string();
-
-                let asset_index = version_json.asset_index.id.clone();
-
-                // let game_args = version_json.clone().arguments.clone().unwrap().game.unwrap();
-                // do to struct with that var-s
-
-                let mut game_args: HashMap<String, String> = HashMap::new();
-                game_args.insert("username".into(), "Daimon".into());
-                game_args.insert("uuid".into(), "00000000-0000-0000-0000-000000000000".into());
-                game_args.insert("accessToken".into(), "1234567890abcdef".into());
-                game_args.insert("gameDir".into(), game_dir);
-                game_args.insert("versionType".into(), "release".into());
-                game_args.insert("version".into(), version);
-                game_args.insert("assetsDir".into(), assets_path);
-                game_args.insert("assetIndex".into(), asset_index);
-
-                let command = MinecraftLaunchArgs {
-                    // main_class: version_json.main_class.clone(),
-                    main_class: BOOTSTRAP_MAIN_CLASS.to_string(),
-                    jvm_args: vec!["-Xmx2G".into()],
-                    game_args,
-                    classpath,
-                };
-
-                let _ = tx.send(command);
-            }
+            let on_install = || {
+                let _ = status.send(installing);
+            };
+            let command =
+                prepare_game(&client, &root_path, os, &version, &loader, game_dir, on_install);
+            let _ = tx.send(command.await.map_err(|err| format!("Minecraft {version}: {err}")));
         });
     }
 
-    fn run_game(&mut self, command: MinecraftLaunchArgs) {
-        self.status = util::t(&self.translator, "launching");
-
-        let root_path = &self.config.root_path;
-        let classpath = &command.classpath;
-
-        let mut cmd = Command::new("java");
-        cmd.current_dir(root_path);
-
-        for arg in command.jvm_args {
-            cmd.arg(arg);
-        }
-
-        cmd.arg("-cp");
-        cmd.arg(classpath);
-        cmd.arg(command.main_class);
-
-        for arg in command.game_args {
-            let key = arg.0;
-            let value = arg.1;
-            let game_arg = format!("--{key}");
-            cmd.arg(game_arg);
-            cmd.arg(value);
-        }
-
-        println!("{:?}", cmd);
-        match cmd.spawn() {
+    fn run_game(&mut self, args: &MinecraftLaunchArgs) {
+        let mut command = launch::java_command(args);
+        println!("{command:?}");
+        match command.spawn() {
             Ok(_) => self.status = util::t(&self.translator, "launched"),
             Err(error) => self.status = format!("Failed to launch game: {error}"),
         }
@@ -174,6 +88,42 @@ impl AppState {
             Some(0)
         };
     }
+}
+
+/// Докачивает игру и загрузчик и собирает команду запуска.
+async fn prepare_game(
+    client: &ClientWithMiddleware,
+    root_path: &str,
+    os: OsType,
+    version: &str,
+    loader: &Loader,
+    game_dir: Option<PathBuf>,
+    on_install: impl FnOnce(),
+) -> UtilResult<MinecraftLaunchArgs> {
+    let root = std::path::absolute(root_path)?;
+    let url = AppState::get_version_url(client, version).await?;
+    let service = ValidationService::new(client, url, &root, os).await?;
+    service.validate_version().await?;
+
+    let loader_dir = loader::loader_dir(&root, version, loader);
+    let profile = loader::prepare(client, &loader_dir, version, loader, on_install).await?;
+
+    let paths = LaunchPaths {
+        game_dir: match game_dir {
+            Some(dir) => std::path::absolute(dir)?,
+            None => util::game_path(&root, version),
+        },
+        loader_libraries: profile.is_some().then(|| loader::libraries_dir(&loader_dir)),
+        root,
+    };
+    // Уже запущенная игра держит этот файл открытым, зря его не переписываем.
+    let bootstrap = paths.root.join(BOOTSTRAP_JAR);
+    if tokio::fs::read(&bootstrap).await.ok().as_deref() != Some(BOOTSTRAP) {
+        util::save_file(&bootstrap, BOOTSTRAP).await?;
+    }
+    tokio::fs::create_dir_all(&paths.game_dir).await?;
+    tokio::fs::create_dir_all(util::natives_path(&paths.root, version)).await?;
+    Ok(launch::build(&service.version_json, profile.as_ref(), &paths, os)?)
 }
 
 pub fn wire_callbacks(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
@@ -287,7 +237,7 @@ pub fn wire_callbacks(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 if state.current_configuration().is_some() {
                     state.sync_build(true);
                 } else if let Some(version) = state.get_selected_version_name() {
-                    state.prelude_play(version, None);
+                    state.prelude_play(version, Loader::Vanilla, None);
                 }
                 window.set_status_text(state.status.clone().into());
             }
@@ -399,10 +349,6 @@ pub fn process_channels(ui: &AppWindow, state: &mut AppState) {
         state.apply_build_event(event);
     }
 
-    while let Ok(command) = state.channels.launch.1.try_recv() {
-        state.run_game(command);
-    }
-
     while let Ok(manifest) = state.channels.manifest.1.try_recv() {
         state.apply_manifest(manifest);
     }
@@ -421,11 +367,15 @@ pub fn process_channels(ui: &AppWindow, state: &mut AppState) {
         state.download_minecraft_version(minecraft.clone());
     }
 
-    while let Ok((service, game_dir)) = state.channels.validation_service.1.try_recv() {
-        state.launch_game(service, game_dir);
-    }
     while let Ok(status) = state.channels.status.1.try_recv() {
         state.status = status;
+    }
+    while let Ok(command) = state.channels.launch.1.try_recv() {
+        state.launching = false;
+        match command {
+            Ok(args) => state.run_game(&args),
+            Err(err) => state.status = err,
+        }
     }
 
     ui.set_status_text(state.status.clone().into());
@@ -482,7 +432,7 @@ fn set_selection_labels(ui: &AppWindow, state: &AppState) {
     ui.set_selected_version_name(version.into());
     ui.set_signed_in(state.signed_in);
     ui.set_totp_visible(state.totp_ticket.is_some());
-    ui.set_busy(state.signing_in || state.syncing);
+    ui.set_busy(state.signing_in || state.syncing || state.launching);
 }
 
 fn previous_index(selected: Option<usize>, len: usize) -> Option<usize> {

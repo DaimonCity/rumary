@@ -4,6 +4,8 @@ mod builds;
 mod config;
 pub mod download;
 mod i18n;
+pub mod launch;
+pub mod loader;
 pub mod result;
 pub mod sync;
 #[cfg(test)]

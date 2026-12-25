@@ -9,7 +9,6 @@ use sha1::Sha1;
 use sha2::Digest;
 use sha2::Sha256;
 use std::error::Error;
-use std::fs;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -62,15 +61,8 @@ pub fn game_path<P: AsRef<Path>>(root_path: P, version: &str) -> PathBuf {
     root_path.as_ref().join("profiles").join(version)
 }
 
-pub async fn verify_path<P: AsRef<Path>>(path: P) -> UtilResult<()> {
-    let path = path.as_ref();
-    if !path.exists()
-        && let Err(e) = tokio::fs::create_dir_all(path).await
-    {
-        eprintln!("{e}");
-    };
-
-    Ok(())
+pub fn natives_path<P: AsRef<Path>>(root_path: P, version: &str) -> PathBuf {
+    root_path.as_ref().join("natives").join(version)
 }
 
 pub async fn download_file<U: IntoUrl>(client: &ClientWithMiddleware, url: U) -> UtilResult<Bytes> {
@@ -81,7 +73,7 @@ pub async fn get_response<U: IntoUrl>(
     client: &ClientWithMiddleware,
     url: U,
 ) -> UtilResult<Response> {
-    Ok(client.get(url).send().await?)
+    Ok(client.get(url).send().await?.error_for_status()?)
 }
 
 pub async fn read_json<P: AsRef<Path>, J: DeserializeOwned + Send + 'static>(
@@ -141,22 +133,6 @@ pub async fn _save_json<P: AsRef<Path>, J: Serialize + Send + Sync + 'static>(
     save_file(json_path, &data).await?;
 
     Ok(())
-}
-
-pub fn collect_jars(dir: &Path, jars: &mut Vec<String>) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-
-            if path.is_dir() {
-                collect_jars(&path, jars);
-            } else if let Some(ext) = path.extension()
-                && ext == "jar"
-            {
-                jars.push(path.to_string_lossy().to_string());
-            }
-        }
-    }
 }
 
 pub enum HashAlgo {
