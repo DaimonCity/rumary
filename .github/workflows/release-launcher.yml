@@ -55,8 +55,8 @@ jobs:
           echo "RUMARY_LAUNCHER_VERSION=$version" >> "$GITHUB_ENV"
       - name: Install Rust # та же версия, что в CI
         run: |
-          rustup toolchain install 1.94 --profile minimal
-          rustup default 1.94
+          rustup toolchain install 1.99 --profile minimal
+          rustup default 1.99
       - name: Install Slint build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -82,8 +82,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install Rust
         run: |
-          rustup toolchain install 1.94 --profile minimal
-          rustup default 1.94
+          rustup toolchain install 1.99 --profile minimal
+          rustup default 1.99
       - run: cargo build --release --locked -p rumary-launcher-builder
       - uses: actions/download-artifact@v8
         with:
