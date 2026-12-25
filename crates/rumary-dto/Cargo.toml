@@ -18,8 +18,8 @@ semver = "1.0.28"
 [features]
 mojang = []
 domain_launcher = []
-# domain_api переиспользует request/response DTO (LoginOutcome и др.),
-# поэтому без dto_api он не собирается — включаем его явно.
-domain_api = ["dto_api"]
+# domain_api переиспользует request/response DTO (LoginOutcome и др.) и права,
+# поэтому без dto_api и domain_perms он не собирается — включаем их явно.
+domain_api = ["dto_api", "domain_perms"]
 dto_api = []
 domain_perms = []

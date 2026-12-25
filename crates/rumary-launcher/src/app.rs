@@ -1,4 +1,6 @@
-use crate::config::LauncherConfig;
+use crate::api_client::ApiClient;
+use crate::builds::BuildEvent;
+use crate::config::{LauncherConfig, session_path};
 use crate::download::MANIFEST_URL;
 use crate::i18n::Translator;
 use crate::result::AppResult;
@@ -18,6 +20,7 @@ use slint::ComponentHandle;
 use std::cell::RefCell;
 use std::env;
 use std::error::Error;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -31,22 +34,15 @@ pub struct AppChannels {
         mpsc::Sender<VersionManifest>,
         mpsc::Receiver<VersionManifest>,
     ),
-    pub clients: (
-        mpsc::Sender<Vec<GetInstanceResponse>>,
-        mpsc::Receiver<Vec<GetInstanceResponse>>,
-    ),
-    pub profiles: (
-        mpsc::Sender<Vec<GetConfigurationResponse>>,
-        mpsc::Receiver<Vec<GetConfigurationResponse>>,
-    ),
+    pub builds: (mpsc::Sender<BuildEvent>, mpsc::Receiver<BuildEvent>),
     pub launch: (
         mpsc::Sender<MinecraftLaunchArgs>,
         mpsc::Receiver<MinecraftLaunchArgs>,
     ),
     pub minecraft: (mpsc::Sender<VersionJson>, mpsc::Receiver<VersionJson>),
     pub validation_service: (
-        mpsc::Sender<ValidationService>,
-        mpsc::Receiver<ValidationService>,
+        mpsc::Sender<(ValidationService, Option<PathBuf>)>,
+        mpsc::Receiver<(ValidationService, Option<PathBuf>)>,
     ),
     pub status: (mpsc::Sender<String>, mpsc::Receiver<String>),
 }
@@ -56,25 +52,32 @@ pub struct AppState {
     pub translator: Translator,
     pub config: LauncherConfig,
     pub show_settings: bool,
-    pub clients: Vec<GetInstanceResponse>,
-    pub profiles: Vec<GetConfigurationResponse>,
+    pub instances: Vec<GetInstanceResponse>,
+    pub configurations: Vec<GetConfigurationResponse>,
     pub versions: Vec<ChosenVersion>,
-    pub selected_client: Option<usize>,
-    pub selected_profile: Option<usize>,
+    pub selected_instance: Option<usize>,
+    pub selected_configuration: Option<usize>,
     pub selected_version: Option<usize>,
     pub status: String,
     pub rt: Runtime,
     pub channels: AppChannels,
     pub reqwest_client: ClientWithMiddleware,
+    pub api: ApiClient,
+    pub signed_in: bool,
+    pub signing_in: bool,
+    /// Пароль уже проверен, сервер ждёт код из приложения.
+    pub totp_ticket: Option<String>,
+    pub syncing: bool,
 }
 
 impl AppState {
     fn new() -> AppResult<Self> {
-        let config = confy::load("rumary-launcher", None).unwrap_or_default();
+        let config: LauncherConfig = confy::load("rumary-launcher", None).unwrap_or_default();
         let retry_policy = ExponentialBackoff::builder().build_with_max_retries(5);
         let reqwest_client = ClientBuilder::new(reqwest::Client::new())
             .with(RetryTransientMiddleware::new_with_policy(retry_policy))
             .build();
+        let api = ApiClient::new(&config.api_url, session_path())?;
         let current_os = OsType::try_from(env::consts::OS)?;
 
         Ok(Self {
@@ -82,18 +85,17 @@ impl AppState {
             translator: Translator::new("ru"),
             config,
             show_settings: false,
-            clients: Vec::new(),
-            profiles: Vec::new(),
+            instances: Vec::new(),
+            configurations: Vec::new(),
             versions: Vec::new(),
-            selected_client: None,
-            selected_profile: None,
+            selected_instance: None,
+            selected_configuration: None,
             selected_version: None,
             status: "Ready".to_string(),
             rt: Runtime::new()?,
             channels: AppChannels {
                 // files: mpsc::channel(),
-                clients: mpsc::channel(),
-                profiles: mpsc::channel(),
+                builds: mpsc::channel(),
                 manifest: mpsc::channel(),
                 minecraft: mpsc::channel(),
                 launch: mpsc::channel(),
@@ -101,17 +103,17 @@ impl AppState {
                 status: mpsc::channel(),
             },
             reqwest_client,
+            signed_in: api.has_session(),
+            api,
+            signing_in: false,
+            totp_ticket: None,
+            syncing: false,
         })
     }
 
     pub(crate) fn get_selected_version_name(&self) -> Option<String> {
         let index = self.selected_version?;
         Some(self.versions[index].name.clone())
-    }
-
-    pub(crate) fn get_version(&self) -> Option<ChosenVersion> {
-        let index = self.selected_version?;
-        Some(self.versions[index].clone())
     }
 
     pub(crate) fn save_config(&self) {
@@ -150,7 +152,9 @@ impl LauncherApp {
 
         {
             let state_mut = state.borrow_mut();
-            state_mut.fetch_clients();
+            if state_mut.signed_in {
+                state_mut.fetch_instances();
+            }
             ui::set_common_ui_values(&ui, &state_mut);
         }
 

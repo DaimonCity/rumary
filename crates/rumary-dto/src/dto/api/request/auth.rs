@@ -42,13 +42,13 @@ pub struct ClaimsV2Request {
     pub iat: usize,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct LoginRequest {
     pub login: String,
     pub password: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct TotpLoginRequest {
     /// Билет из ответа `/auth/login`: доказывает, что пароль уже проверен.
     pub totp_ticket: String,

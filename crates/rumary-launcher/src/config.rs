@@ -57,3 +57,9 @@ fn default_client_path() -> String {
         }
     }
 }
+
+/// Файл сессии лежит рядом с настройками, но с доступом только для владельца.
+pub fn session_path() -> Option<std::path::PathBuf> {
+    let config = confy::get_configuration_file_path("rumary-launcher", None).ok()?;
+    Some(config.with_file_name("session.json"))
+}

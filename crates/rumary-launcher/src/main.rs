@@ -1,8 +1,13 @@
+pub mod api_client;
 mod app;
+mod builds;
 mod config;
 pub mod download;
 mod i18n;
 pub mod result;
+pub mod sync;
+#[cfg(test)]
+mod test_server;
 mod ui;
 pub mod util;
 pub mod validation;
