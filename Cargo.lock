@@ -4998,6 +4998,7 @@ dependencies = [
 name = "rumary-launcher"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "bytes",
  "confy",
  "hex",
@@ -5013,6 +5014,7 @@ dependencies = [
  "sha2 0.11.0",
  "slint",
  "slint-build",
+ "tempfile",
  "tokio",
  "uuid",
 ]

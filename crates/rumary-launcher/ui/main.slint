@@ -3,13 +3,13 @@ import { Button, HorizontalBox, LineEdit, VerticalBox } from "std-widgets.slint"
 export component AppWindow inherits Window {
     title: root.window_title;
     width: 560px;
-    height: 620px;
+    height: 720px;
 
     in-out property <string> window_title: "Rumary Launcher";
     in-out property <string> status_text: "Ready";
 
-    in-out property <string> selected_client_name: "";
-    in-out property <string> selected_profile_name: "";
+    in-out property <string> selected_instance_name: "";
+    in-out property <string> selected_configuration_name: "";
     in-out property <string> selected_version_name: "";
 
     in-out property <string> play_label: "PLAY";
@@ -17,8 +17,8 @@ export component AppWindow inherits Window {
     in-out property <string> fetch_versions_label: "Get versions";
     in-out property <string> download_version_label: "Download selected version";
 
-    in-out property <string> client_label: "Client";
-    in-out property <string> profile_label: "Profile";
+    in-out property <string> instance_label: "Instance";
+    in-out property <string> configuration_label: "Configuration";
     in-out property <string> version_label: "Version";
     in-out property <string> api_url_label: "API URL";
     in-out property <string> client_path_label: "Client Path";
@@ -29,12 +29,28 @@ export component AppWindow inherits Window {
     in-out property <string> username: "";
     in-out property <bool> settings_visible: false;
 
+    in-out property <string> login_label: "Login";
+    in-out property <string> password_label: "Password";
+    in-out property <string> totp_label: "Code";
+    in-out property <string> sign_in_label: "Sign in";
+    in-out property <string> sign_out_label: "Sign out";
+    in-out property <string> cancel_label: "Cancel";
+    in-out property <string> refresh_label: "Refresh list";
+    in-out property <string> sync_label: "Update build";
+
+    in-out property <string> login: "";
+    in-out property <string> password: "";
+    in-out property <string> totp_code: "";
+    in property <bool> signed_in: false;
+    in property <bool> totp_visible: false;
+    in property <bool> busy: false;
+
     callback language_en();
     callback language_ru();
-    callback previous_client();
-    callback next_client();
-    callback previous_profile();
-    callback next_profile();
+    callback previous_instance();
+    callback next_instance();
+    callback previous_configuration();
+    callback next_configuration();
     callback previous_version();
     callback next_version();
     callback play();
@@ -42,6 +58,12 @@ export component AppWindow inherits Window {
     callback fetch_versions();
     callback download_selected_version();
     callback save_settings();
+    callback sign_in();
+    callback confirm_totp();
+    callback cancel_totp();
+    callback sign_out();
+    callback refresh_instances();
+    callback sync_build();
 
     VerticalBox {
         padding: 12px;
@@ -77,36 +99,97 @@ export component AppWindow inherits Window {
             Text { text: root.version_label + ": " + root.selected_version_name; }
         }
 
-        HorizontalBox {
+        if !root.signed_in && !root.totp_visible : HorizontalBox {
             spacing: 8px;
-            Button {
-                text: "<";
-                clicked => { root.previous_client(); }
+            LineEdit {
+                placeholder-text: root.login_label;
+                text <=> root.login;
+                enabled: !root.busy;
+            }
+            LineEdit {
+                placeholder-text: root.password_label;
+                input-type: InputType.password;
+                text <=> root.password;
+                enabled: !root.busy;
+                accepted => { root.sign_in(); }
             }
             Button {
-                text: ">";
-                clicked => { root.next_client(); }
+                text: root.sign_in_label;
+                enabled: !root.busy && root.login != "" && root.password != "";
+                clicked => { root.sign_in(); }
             }
-            Text { text: root.client_label + ": " + root.selected_client_name; }
         }
 
-        HorizontalBox {
+        if !root.signed_in && root.totp_visible : HorizontalBox {
+            spacing: 8px;
+            LineEdit {
+                placeholder-text: root.totp_label;
+                text <=> root.totp_code;
+                enabled: !root.busy;
+                accepted => { root.confirm_totp(); }
+            }
+            Button {
+                text: root.sign_in_label;
+                enabled: !root.busy && root.totp_code != "";
+                clicked => { root.confirm_totp(); }
+            }
+            Button {
+                text: root.cancel_label;
+                enabled: !root.busy;
+                clicked => { root.cancel_totp(); }
+            }
+        }
+
+        if root.signed_in : HorizontalBox {
             spacing: 8px;
             Button {
                 text: "<";
-                clicked => { root.previous_profile(); }
+                clicked => { root.previous_instance(); }
             }
             Button {
                 text: ">";
-                clicked => { root.next_profile(); }
+                clicked => { root.next_instance(); }
             }
-            Text { text: root.profile_label + ": " + root.selected_profile_name; }
+            Text { text: root.instance_label + ": " + root.selected_instance_name; }
+        }
+
+        if root.signed_in : HorizontalBox {
+            spacing: 8px;
+            Button {
+                text: "<";
+                clicked => { root.previous_configuration(); }
+            }
+            Button {
+                text: ">";
+                clicked => { root.next_configuration(); }
+            }
+            Text { text: root.configuration_label + ": " + root.selected_configuration_name; }
+        }
+
+        if root.signed_in : HorizontalBox {
+            spacing: 8px;
+            Button {
+                text: root.sync_label;
+                enabled: !root.busy;
+                clicked => { root.sync_build(); }
+            }
+            Button {
+                text: root.refresh_label;
+                enabled: !root.busy;
+                clicked => { root.refresh_instances(); }
+            }
+            Button {
+                text: root.sign_out_label;
+                enabled: !root.busy;
+                clicked => { root.sign_out(); }
+            }
         }
 
         HorizontalBox {
             spacing: 8px;
             Button {
                 text: root.play_label;
+                enabled: !root.busy;
                 clicked => { root.play(); }
             }
             Button {
@@ -124,7 +207,10 @@ export component AppWindow inherits Window {
             clicked => { root.download_selected_version(); }
         }
 
-        Text { text: root.status_text; }
+        Text {
+            text: root.status_text;
+            wrap: word-wrap;
+        }
 
         if root.settings_visible : VerticalBox {
             spacing: 8px;
