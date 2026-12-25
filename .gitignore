@@ -1,7 +1,6 @@
 /target
 /.env
 /.idea
-/Cargo.lock
 /.claude
 /frontend/node_modules
 /frontend/dist
