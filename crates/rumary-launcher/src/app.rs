@@ -5,7 +5,6 @@ use crate::download::MANIFEST_URL;
 use crate::i18n::Translator;
 use crate::result::AppResult;
 use crate::ui::AppWindow;
-use crate::validation::ValidationService;
 use crate::{ui, util};
 use reqwest::IntoUrl;
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
@@ -20,7 +19,6 @@ use slint::ComponentHandle;
 use std::cell::RefCell;
 use std::env;
 use std::error::Error;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -36,14 +34,10 @@ pub struct AppChannels {
     ),
     pub builds: (mpsc::Sender<BuildEvent>, mpsc::Receiver<BuildEvent>),
     pub launch: (
-        mpsc::Sender<MinecraftLaunchArgs>,
-        mpsc::Receiver<MinecraftLaunchArgs>,
+        mpsc::Sender<Result<MinecraftLaunchArgs, String>>,
+        mpsc::Receiver<Result<MinecraftLaunchArgs, String>>,
     ),
     pub minecraft: (mpsc::Sender<VersionJson>, mpsc::Receiver<VersionJson>),
-    pub validation_service: (
-        mpsc::Sender<(ValidationService, Option<PathBuf>)>,
-        mpsc::Receiver<(ValidationService, Option<PathBuf>)>,
-    ),
     pub status: (mpsc::Sender<String>, mpsc::Receiver<String>),
 }
 
@@ -68,13 +62,20 @@ pub struct AppState {
     /// Пароль уже проверен, сервер ждёт код из приложения.
     pub totp_ticket: Option<String>,
     pub syncing: bool,
+    /// Игра и загрузчик докачиваются, команда запуска ещё не готова.
+    pub launching: bool,
 }
 
 impl AppState {
     fn new() -> AppResult<Self> {
         let config: LauncherConfig = confy::load("rumary-launcher", None).unwrap_or_default();
         let retry_policy = ExponentialBackoff::builder().build_with_max_retries(5);
-        let reqwest_client = ClientBuilder::new(reqwest::Client::new())
+        // Без таймаута одно зависшее соединение навсегда остановит запуск игры.
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
+            .build()?;
+        let reqwest_client = ClientBuilder::new(http)
             .with(RetryTransientMiddleware::new_with_policy(retry_policy))
             .build();
         let api = ApiClient::new(&config.api_url, session_path())?;
@@ -99,7 +100,6 @@ impl AppState {
                 manifest: mpsc::channel(),
                 minecraft: mpsc::channel(),
                 launch: mpsc::channel(),
-                validation_service: mpsc::channel(),
                 status: mpsc::channel(),
             },
             reqwest_client,
@@ -108,6 +108,7 @@ impl AppState {
             signing_in: false,
             totp_ticket: None,
             syncing: false,
+            launching: false,
         })
     }
 
