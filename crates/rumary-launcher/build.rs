@@ -12,6 +12,12 @@ fn check_distribution() {
         "RUMARY_LAUNCHER_ID may contain only a-z, 0-9 and -"
     );
 
+    let name = env("RUMARY_LAUNCHER_NAME");
+    assert!(
+        name.trim() == name && !name.contains(char::is_control),
+        "RUMARY_LAUNCHER_NAME must be one line without spaces around it"
+    );
+
     let version = env("RUMARY_LAUNCHER_VERSION");
     let is_number = |part: &str| {
         part.parse::<u64>().is_ok_and(|number| number.to_string() == part)
