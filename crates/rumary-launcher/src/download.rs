@@ -1,10 +1,13 @@
 use crate::app::AppState;
+use crate::launch::JarFile;
 use crate::result::UtilResult;
 use crate::util;
-use reqwest::IntoUrl;
+use crate::util::HashAlgo;
+use reqwest::{IntoUrl, StatusCode};
 use reqwest_middleware::ClientWithMiddleware;
 use rumary_dto::domain::launcher::ChosenVersion;
 use rumary_dto::mojang::dto::response::{AssetJson, Library, VersionJson, VersionManifest};
+use sha1::{Digest, Sha1};
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
@@ -137,6 +140,85 @@ pub async fn download_lib<U: IntoUrl, P: AsRef<Path>>(
     util::save_file(lib_path, &bytes).await?;
 
     Ok(())
+}
+
+/// Скачивает недостающие и повреждённые библиотеки в `dir`.
+pub async fn fetch_jars(
+    client: &ClientWithMiddleware,
+    dir: &Path,
+    jars: &[JarFile],
+) -> UtilResult<()> {
+    let mut set = JoinSet::new();
+    for jar in jars {
+        let (client, path, jar) = (client.clone(), dir.join(&jar.path), jar.clone());
+        set.spawn(async move { fetch_verified(&client, &path, &jar.url, jar.sha1.as_deref()).await });
+        if set.len() > 20
+            && let Some(res) = set.join_next().await
+        {
+            res??;
+        }
+    }
+    while let Some(res) = set.join_next().await {
+        res??;
+    }
+    Ok(())
+}
+
+/// Скачивает файл, если его ещё нет или хеш не совпал.
+pub async fn fetch_verified(
+    client: &ClientWithMiddleware,
+    path: &Path,
+    url: &str,
+    sha1: Option<&str>,
+) -> UtilResult<()> {
+    let is_ready = match sha1 {
+        Some(sha1) => util::verify_file_hash(path, sha1, HashAlgo::Sha1).await?,
+        None => path.is_file(),
+    };
+    if is_ready {
+        return Ok(());
+    }
+    download_verified(client, path, url, sha1).await
+}
+
+/// Файл появляется под своим именем только целым и с верным хешем.
+pub async fn download_verified(
+    client: &ClientWithMiddleware,
+    path: &Path,
+    url: &str,
+    sha1: Option<&str>,
+) -> UtilResult<()> {
+    if url.is_empty() {
+        return Err(format!("{} is missing or corrupted", path.display()).into());
+    }
+    let bytes = util::download_file(client, url).await?;
+    if let Some(sha1) = sha1
+        && !hex::encode(Sha1::digest(&bytes)).eq_ignore_ascii_case(sha1)
+    {
+        return Err(format!("{url}: SHA-1 does not match").into());
+    }
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    util::save_file(&part, &bytes).await?;
+    fs::rename(&part, path).await?;
+    Ok(())
+}
+
+/// Хеш, который репозиторий Maven хранит рядом с файлом. `None` — его не публиковали.
+pub async fn published_sha1(
+    client: &ClientWithMiddleware,
+    url: &str,
+) -> UtilResult<Option<String>> {
+    let response = client.get(format!("{url}.sha1")).send().await?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let text = response.error_for_status()?.text().await?;
+    let sha1 = text.split_whitespace().next().unwrap_or_default();
+    if sha1.len() != 40 || hex::decode(sha1).is_err() {
+        return Err(format!("{url}.sha1: invalid hash").into());
+    }
+    Ok(Some(sha1.to_string()))
 }
 
 pub async fn download_minecraft_jar<P: AsRef<Path>>(
