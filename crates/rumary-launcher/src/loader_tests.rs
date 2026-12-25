@@ -98,6 +98,7 @@ async fn corrupted_library_is_not_installed() {
 #[tokio::test]
 async fn installed_loader_is_reused_offline() {
     let temp = tempfile::tempdir().unwrap();
+    let libraries = temp.path().join("shared");
     let loader = Loader::Fabric(version("0.16.10"));
     let jar = JarFile::new("a:a:1", "a.jar".into(), String::new(), Some(sha1("a"))).unwrap();
     let profile = LoaderProfile {
@@ -105,31 +106,41 @@ async fn installed_loader_is_reused_offline() {
         jvm_args: vec![],
         game_args: vec![],
         libraries: vec![jar],
+        installed_files: vec!["client/extra.jar".into()],
     };
     util::save_serde(temp.path().join(PROFILE_FILE), Arc::new(profile)).await.unwrap();
-    util::save_file(libraries_dir(temp.path()).join("a.jar"), b"a").await.unwrap();
+    util::save_file(libraries.join("a.jar"), b"a").await.unwrap();
+    let extra = libraries.join("client/extra.jar");
+    util::save_file(&extra, b"extra").await.unwrap();
     let on_install = || panic!("must not install");
-    let profile = prepare(&client(), temp.path(), "1.21.1", &loader, on_install).await.unwrap();
-    assert_eq!(profile.unwrap().main_class, "Main");
+    let profile = prepare(&client(), temp.path(), &libraries, "1.21.1", &loader, on_install).await.unwrap();
+    let profile = profile.unwrap();
+    assert_eq!(profile.main_class, "Main");
+
+    // Такой файл не скачать отдельно, поэтому без него нужна новая установка.
+    std::fs::remove_file(extra).unwrap();
+    assert!(!has_generated_files(&libraries, &profile).await);
 }
 
 #[tokio::test]
 async fn network_failure_keeps_installed_loader() {
     let (url, _files) = start().await;
     let temp = tempfile::tempdir().unwrap();
+    let libraries = temp.path().join("shared");
     let jar = |name: &str, url| JarFile::new(name, format!("{name}.jar"), url, Some(sha1("a"))).unwrap();
     let profile = LoaderProfile {
         main_class: "Main".into(),
         jvm_args: vec![],
         game_args: vec![],
         libraries: vec![jar("generated", String::new()), jar("lost", format!("{url}/lost.jar"))],
+        installed_files: vec![],
     };
-    let generated = libraries_dir(temp.path()).join("generated.jar");
+    let generated = libraries.join("generated.jar");
     util::save_serde(temp.path().join(PROFILE_FILE), Arc::new(profile)).await.unwrap();
     util::save_file(&generated, b"a").await.unwrap();
     let loader = Loader::Forge(version("52.1.0"));
     let on_install = || panic!("must not reinstall");
-    assert!(prepare(&client(), temp.path(), "1.21.1", &loader, on_install).await.is_err());
+    assert!(prepare(&client(), temp.path(), &libraries, "1.21.1", &loader, on_install).await.is_err());
     assert!(generated.exists());
 }
 

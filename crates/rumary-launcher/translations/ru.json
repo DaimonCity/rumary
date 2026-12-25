@@ -4,6 +4,7 @@
   "eng": "Английский",
   "rus": "Русский",
   "checking_files": "Проверка файлов...",
+  "downloading_game": "Загрузка Minecraft {version}...",
   "launching": "Запуск игры...",
   "installing_loader": "Установка {loader}. Это может занять пару минут...",
   "launched": "Игра запущена!",

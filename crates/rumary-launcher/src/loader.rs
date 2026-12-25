@@ -2,22 +2,27 @@
 
 use crate::download::{download_verified, fetch_jars, published_sha1};
 use crate::launch::{JAVA, JarFile, maven_path};
+use crate::layout::{self, Existing};
 use crate::result::UtilResult;
 use crate::util::{self, HashAlgo};
 use reqwest_middleware::ClientWithMiddleware;
 use rumary_dto::domain::api::Loader;
 use rumary_dto::mojang::dto::response::{Argument, Arguments, LibraryDownloads};
 use serde::{Deserialize, Serialize};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::fs;
 use tokio::process::Command;
+use tokio::task;
 
 const FABRIC_META: &str = "https://meta.fabricmc.net/v2/versions/loader";
 const FORGE_MAVEN: &str = "https://maven.minecraftforge.net";
 const NEOFORGE_MAVEN: &str = "https://maven.neoforged.net/releases";
 /// Появляется последним, поэтому означает законченную установку.
-const PROFILE_FILE: &str = "profile.json";
+pub const PROFILE_FILE: &str = "profile.json";
+/// Временная папка установщика внутри папки загрузчика.
+const INSTALL_DIR: &str = ".install";
 
 /// Установленный загрузчик: всё, что он добавляет к запуску игры.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +31,10 @@ pub struct LoaderProfile {
     pub jvm_args: Vec<Argument>,
     pub game_args: Vec<Argument>,
     pub libraries: Vec<JarFile>,
+    /// Файлы установщика, которых нет в `libraries`: загрузчик ищет их сам,
+    /// а скачать их заново неоткуда.
+    #[serde(default)]
+    pub installed_files: Vec<String>,
 }
 
 /// Профиль в формате лаунчера Mojang, его отдают все три загрузчика.
@@ -60,6 +69,7 @@ impl RawProfile {
             jvm_args: arguments.jvm.unwrap_or_default(),
             game_args: arguments.game.unwrap_or_default(),
             libraries: libraries.collect::<Result<_, _>>()?,
+            installed_files: Vec::new(),
         })
     }
 }
@@ -87,11 +97,7 @@ pub fn title(loader: &Loader) -> String {
     }
 }
 
-pub fn libraries_dir(dir: &Path) -> PathBuf {
-    dir.join("libraries")
-}
-
-/// У каждой версии загрузчика своя папка, чтобы библиотеки не смешивались.
+/// Здесь только профиль загрузчика, его библиотеки лежат в общей папке.
 pub fn loader_dir(root: &Path, minecraft: &str, loader: &Loader) -> PathBuf {
     root.join("loaders").join(minecraft).join(title(loader))
 }
@@ -101,6 +107,7 @@ pub fn loader_dir(root: &Path, minecraft: &str, loader: &Loader) -> PathBuf {
 pub async fn prepare(
     client: &ClientWithMiddleware,
     dir: &Path,
+    libraries: &Path,
     minecraft: &str,
     loader: &Loader,
     on_install: impl FnOnce(),
@@ -110,10 +117,10 @@ pub async fn prepare(
     };
     let profile_path = dir.join(PROFILE_FILE);
     if let Ok(profile) = util::read_json::<_, LoaderProfile>(&profile_path).await
-        && has_generated_files(dir, &profile).await
+        && has_generated_files(libraries, &profile).await
     {
         // Сбой сети здесь — ошибка, а не повод удалять установленный загрузчик.
-        fetch_jars(client, &libraries_dir(dir), &profile.libraries).await?;
+        fetch_jars(client, libraries, &profile.libraries).await?;
         return Ok(Some(profile));
     }
 
@@ -126,18 +133,18 @@ pub async fn prepare(
         }
         Loader::Forge(_) | Loader::NeoForge(_) => {
             let url = installer_url(loader, minecraft, &version);
-            install_forge(client, &url, dir, minecraft).await?
+            install_forge(client, &url, dir, libraries, minecraft).await?
         }
     };
-    fetch_jars(client, &libraries_dir(dir), &profile.libraries).await?;
+    fetch_jars(client, libraries, &profile.libraries).await?;
     util::save_serde(&profile_path, Arc::new(profile.clone())).await?;
     Ok(Some(profile))
 }
 
 /// Файлы без ссылки может восстановить только установщик.
-async fn has_generated_files(dir: &Path, profile: &LoaderProfile) -> bool {
+async fn has_generated_files(libraries: &Path, profile: &LoaderProfile) -> bool {
     for jar in profile.libraries.iter().filter(|jar| jar.url.is_empty()) {
-        let path = libraries_dir(dir).join(&jar.path);
+        let path = libraries.join(&jar.path);
         let is_valid = match &jar.sha1 {
             Some(sha1) => util::verify_file_hash(&path, sha1, HashAlgo::Sha1).await.unwrap_or(false),
             None => path.is_file(),
@@ -146,7 +153,7 @@ async fn has_generated_files(dir: &Path, profile: &LoaderProfile) -> bool {
             return false;
         }
     }
-    true
+    profile.installed_files.iter().all(|path| libraries.join(path).is_file())
 }
 
 async fn fabric_profile(
@@ -182,8 +189,11 @@ async fn install_forge(
     client: &ClientWithMiddleware,
     url: &str,
     dir: &Path,
+    libraries: &Path,
     minecraft: &str,
 ) -> UtilResult<LoaderProfile> {
+    // Установщик кладёт рядом и копию игры, поэтому работает во временной папке.
+    let dir = &dir.join(INSTALL_DIR);
     // Остатки прерванной установки установщик мог бы принять за готовые файлы.
     if fs::try_exists(dir).await? {
         fs::remove_dir_all(dir).await?;
@@ -213,8 +223,18 @@ async fn install_forge(
         let last = log.lines().rfind(|line| !line.trim().is_empty()).unwrap_or_default();
         return Err(format!("installer failed: {last}").into());
     }
-    let profile = installed_profile(&dir.join("versions"), minecraft).await?;
-    fs::remove_file(&installer).await?;
+    let mut profile = installed_profile(&dir.join("versions"), minecraft).await?;
+    profile.installed_files = task::spawn_blocking({
+        let (from, to) = (dir.join("libraries"), libraries.to_path_buf());
+        let known = profile.libraries.clone();
+        move || -> io::Result<_> {
+            let files = layout::unlisted_files(&from, &known)?;
+            layout::merge_dir(&from, &to, Existing::Replace)?;
+            Ok(files)
+        }
+    })
+    .await??;
+    fs::remove_dir_all(dir).await?;
     Ok(profile)
 }
 

@@ -6,6 +6,7 @@ mod distribution;
 pub mod download;
 mod i18n;
 pub mod launch;
+mod layout;
 pub mod loader;
 mod player;
 pub mod result;

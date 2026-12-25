@@ -46,6 +46,11 @@ impl Fixture {
         fs::write(path, content).unwrap();
     }
 
+    fn stored(&self, content: &str) -> PathBuf {
+        let sha256 = FileHash::try_from(hex::encode(Sha256::digest(content))).unwrap();
+        stored_path(&self.temp.path().join("files"), &sha256)
+    }
+
     fn read(&self, path: &str) -> Option<String> {
         fs::read_to_string(self.build().join(path)).ok()
     }
@@ -57,9 +62,13 @@ impl Fixture {
     }
 
     async fn sync(&self) -> SyncResult<SyncReport> {
+        self.sync_to(self.build()).await
+    }
+
+    async fn sync_to(&self, build: PathBuf) -> SyncResult<SyncReport> {
         let json = serde_json::to_vec(&self.configuration).unwrap();
         let configuration = serde_json::from_slice(&json).unwrap();
-        sync(&self.api, configuration, self.build(), |_, _| {}).await
+        sync(&self.api, configuration, build, self.temp.path().join("files"), |_, _| {}).await
     }
 }
 
@@ -157,18 +166,59 @@ async fn corrupted_download_leaves_build_untouched() {
 }
 
 #[tokio::test]
-async fn verified_files_are_reused_after_failure() {
+async fn builds_share_downloaded_files() {
     let mut fixture = Fixture::new().await;
-    fixture.publish("mods/a.jar", "a", FileType::Required);
+    fixture.publish("mods/a.jar", "mod", FileType::Required);
+    fixture.publish("config/a.json", "config", FileType::Required);
     fixture.sync().await.unwrap();
+    assert_eq!(fixture.take_downloads().len(), 2);
+
+    let other = fixture.temp.path().join("other");
+    fixture.sync_to(other.clone()).await.unwrap();
+    assert!(fixture.take_downloads().is_empty());
+    let same = |path| same_file::is_same_file(fixture.build().join(path), other.join(path)).unwrap();
+    assert!(same("mods/a.jar"));
+    // Настройки игра правит на месте, поэтому у каждой сборки они свои.
+    assert!(!same("config/a.json"));
+    fixture.write("config/a.json", "changed");
+    assert_eq!(fs::read_to_string(other.join("config/a.json")).unwrap(), "config");
+    assert_eq!(fs::read_to_string(fixture.stored("config")).unwrap(), "config");
+}
+
+#[tokio::test]
+async fn damaged_shared_file_is_downloaded_again() {
+    let mut fixture = Fixture::new().await;
+    fixture.publish("mods/a.jar", "good", FileType::Required);
+    let other = fixture.temp.path().join("other");
+    fixture.sync().await.unwrap();
+    fixture.sync_to(other.clone()).await.unwrap();
     fixture.take_downloads();
 
-    fixture.write("mods/a.jar", "broken");
-    let hash = hex::encode(Sha256::digest("a"));
-    fixture.write(&format!("{STAGING_DIR}/{hash}"), "a");
+    // Запись через ссылку портит файл сразу везде.
+    fixture.write("mods/a.jar", "evil");
+    assert_eq!(fs::read_to_string(fixture.stored("good")).unwrap(), "evil");
     fixture.sync().await.unwrap();
+    fixture.sync_to(other.clone()).await.unwrap();
+    assert_eq!(fixture.take_downloads().len(), 1);
+    assert_eq!(fixture.read("mods/a.jar").as_deref(), Some("good"));
+    assert_eq!(fs::read_to_string(other.join("mods/a.jar")).unwrap(), "good");
+}
+
+#[tokio::test]
+async fn existing_copies_become_shared() {
+    let mut fixture = Fixture::new().await;
+    fixture.publish("mods/a.jar", "a", FileType::Required);
+    let other = fixture.temp.path().join("other");
+    fixture.write("mods/a.jar", "a");
+    fs::create_dir_all(other.join("mods")).unwrap();
+    fs::write(other.join("mods/a.jar"), "a").unwrap();
+
+    assert_eq!(fixture.sync().await.unwrap(), SyncReport::default());
+    assert_eq!(fixture.sync_to(other.clone()).await.unwrap(), SyncReport::default());
     assert!(fixture.take_downloads().is_empty());
-    assert_eq!(fixture.read("mods/a.jar").as_deref(), Some("a"));
+    let mod_path = fixture.build().join("mods/a.jar");
+    assert!(same_file::is_same_file(&mod_path, other.join("mods/a.jar")).unwrap());
+    assert!(same_file::is_same_file(&mod_path, fixture.stored("a")).unwrap());
 }
 
 #[tokio::test]

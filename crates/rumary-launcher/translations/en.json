@@ -4,6 +4,7 @@
   "eng": "English",
   "rus": "Russian",
   "checking_files": "Checking files...",
+  "downloading_game": "Downloading Minecraft {version}...",
   "launching": "Launching game...",
   "installing_loader": "Installing {loader}. This may take a couple of minutes...",
   "launched": "Game launched!",

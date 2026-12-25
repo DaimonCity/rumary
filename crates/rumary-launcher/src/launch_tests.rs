@@ -59,14 +59,14 @@ fn loader(main_class: &str, jvm: &[&str], game: &[&str], libraries: &[&str]) -> 
             .iter()
             .map(|name| JarFile::new(name, maven_path(name).unwrap(), String::new(), None).unwrap())
             .collect(),
+        installed_files: vec![],
     }
 }
 
-fn paths(loader: bool) -> LaunchPaths {
+fn paths() -> LaunchPaths {
     LaunchPaths {
         root: "/root".into(),
         game_dir: "/root/instances/foo/low".into(),
-        loader_libraries: loader.then(|| "/root/loaders/x/libraries".into()),
     }
 }
 
@@ -88,15 +88,15 @@ fn has_pair(args: &[String], name: &str, value: &str) -> bool {
 
 #[test]
 fn vanilla_runs_through_bootstrap() {
-    let args = build(&game(), None, &paths(false), &player(), OsType::Linux).unwrap();
+    let args = build(&game(), None, &paths(), &player(), OsType::Linux).unwrap();
     assert_eq!(
         classpath(&args),
         [
             BOOTSTRAP_JAR,
-            "libraries/1.21.1/org/slf4j/slf4j-api/2.0.9/slf4j-api-2.0.9.jar",
-            "libraries/1.21.1/org/ow2/asm/asm/9.3/asm-9.3.jar",
-            "libraries/1.21.1/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar",
-            "libraries/1.21.1/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar",
+            "libraries/org/slf4j/slf4j-api/2.0.9/slf4j-api-2.0.9.jar",
+            "libraries/org/ow2/asm/asm/9.3/asm-9.3.jar",
+            "libraries/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar",
+            "libraries/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar",
             "versions/1.21.1/client.jar",
         ]
     );
@@ -109,7 +109,7 @@ fn vanilla_runs_through_bootstrap() {
     assert!(has_pair(&args.game_args, "--uuid", "00000000-0000-0000-0000-000000000001"));
     assert!(has_pair(&args.game_args, "--accessToken", NO_MOJANG_TOKEN));
     assert!(has_pair(&args.game_args, "--gameDir", "/root/instances/foo/low"));
-    assert!(has_pair(&args.game_args, "--assetsDir", "/root/assets/1.21.1"));
+    assert!(has_pair(&args.game_args, "--assetsDir", "/root/assets"));
     assert!(has_pair(&args.game_args, "--assetIndex", "17"));
     assert!(has_pair(&args.game_args, "--version", "1.21.1"));
 }
@@ -119,14 +119,14 @@ fn fabric_library_versions_replace_game_ones() {
     let knot = "net.fabricmc.loader.impl.launch.knot.KnotClient";
     let emu = "-DFabricMcEmu= net.minecraft.client.main.Main ";
     let fabric = loader(knot, &[emu], &[], &["org.ow2.asm:asm:9.7.1", "net.fabricmc:fabric-loader:0.16.10"]);
-    let args = build(&game(), Some(&fabric), &paths(true), &player(), OsType::Linux).unwrap();
+    let args = build(&game(), Some(&fabric), &paths(), &player(), OsType::Linux).unwrap();
     let classpath = classpath(&args);
     assert_eq!(
         classpath[..3],
         [
             BOOTSTRAP_JAR,
-            "loaders/x/libraries/org/ow2/asm/asm/9.7.1/asm-9.7.1.jar",
-            "loaders/x/libraries/net/fabricmc/fabric-loader/0.16.10/fabric-loader-0.16.10.jar",
+            "libraries/org/ow2/asm/asm/9.7.1/asm-9.7.1.jar",
+            "libraries/net/fabricmc/fabric-loader/0.16.10/fabric-loader-0.16.10.jar",
         ]
     );
     assert_eq!(classpath.iter().filter(|path| path.contains("/asm-")).count(), 1);
@@ -153,7 +153,7 @@ fn neoforge_starts_directly_with_its_own_arguments() {
         &["--launchTarget", "forgeclient"],
         &["net.neoforged.fancymodloader:loader:4.0.45"],
     );
-    let args = build(&game(), Some(&neoforge), &paths(true), &player(), OsType::Linux).unwrap();
+    let args = build(&game(), Some(&neoforge), &paths(), &player(), OsType::Linux).unwrap();
     assert_eq!(args.main_class, neoforge.main_class);
     assert!(!args.classpath.contains(BOOTSTRAP_JAR));
     assert!(!args.jvm_args.iter().any(|arg| arg.starts_with("-Dloader=")));
@@ -162,7 +162,7 @@ fn neoforge_starts_directly_with_its_own_arguments() {
         [
             "-DignoreList=client-extra,client.jar",
             "-p",
-            "/root/loaders/x/libraries/a.jar:/root/loaders/x/libraries/b.jar",
+            "/root/libraries/a.jar:/root/libraries/b.jar",
             "--add-opens",
             "java.base/a=b",
             "--add-opens",
@@ -176,17 +176,17 @@ fn neoforge_starts_directly_with_its_own_arguments() {
 #[test]
 fn bootstrap_is_skipped_without_slf4j() {
     let version = version(vec![library("org.ow2.asm:asm:9.3")]);
-    let args = build(&version, None, &paths(false), &player(), OsType::Linux).unwrap();
+    let args = build(&version, None, &paths(), &player(), OsType::Linux).unwrap();
     assert_eq!(args.main_class, VANILLA_MAIN_CLASS);
     assert!(!args.classpath.contains(BOOTSTRAP_JAR));
 }
 
 #[test]
 fn libraries_and_arguments_depend_on_os() {
-    let args = build(&game(), None, &paths(false), &player(), OsType::Windows).unwrap();
+    let args = build(&game(), None, &paths(), &player(), OsType::Windows).unwrap();
     assert!(args.classpath.contains("natives-windows.jar;"));
     assert!(!args.classpath.contains("natives-linux"));
-    let args = build(&game(), None, &paths(false), &player(), OsType::MacOs).unwrap();
+    let args = build(&game(), None, &paths(), &player(), OsType::MacOs).unwrap();
     assert!(!args.classpath.contains("natives"));
     assert!(args.jvm_args.contains(&"-XstartOnFirstThread".to_string()));
 }
@@ -243,7 +243,7 @@ fn maven_coordinates_become_paths() {
 
 #[test]
 fn command_runs_in_the_build_directory() {
-    let args = build(&game(), None, &paths(false), &player(), OsType::Linux).unwrap();
+    let args = build(&game(), None, &paths(), &player(), OsType::Linux).unwrap();
     let command = java_command(&args);
     assert_eq!(command.get_current_dir(), Some(Path::new("/root/instances/foo/low")));
     let list: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
