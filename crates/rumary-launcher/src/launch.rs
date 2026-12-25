@@ -97,8 +97,6 @@ pub fn game_libraries(libraries: &[Library], os: OsType) -> Result<Vec<JarFile>,
 pub struct LaunchPaths {
     pub root: PathBuf,
     pub game_dir: PathBuf,
-    /// Библиотеки загрузчика, если он есть.
-    pub loader_libraries: Option<PathBuf>,
 }
 
 pub fn build(
@@ -108,8 +106,7 @@ pub fn build(
     player: &Player,
     os: OsType,
 ) -> Result<MinecraftLaunchArgs, String> {
-    let game_libraries_dir = util::get_libraries_path(&paths.root, &version.id);
-    let loader_libraries_dir = paths.loader_libraries.as_deref().unwrap_or(&game_libraries_dir);
+    let libraries_dir = util::libraries_path(&paths.root);
     let separator = if os == OsType::Windows { ";" } else { ":" };
 
     let game_jars = game_libraries(&version.libraries, os)?;
@@ -124,13 +121,9 @@ pub fn build(
     // Версии библиотек выбирает загрузчик: две версии ASM сразу ломают Fabric.
     let mut seen = HashSet::new();
     let loader_jars = loader.map(|loader| loader.libraries.as_slice()).unwrap_or_default();
-    let jars = loader_jars
-        .iter()
-        .map(|jar| (loader_libraries_dir, jar))
-        .chain(game_jars.iter().map(|jar| (game_libraries_dir.as_path(), jar)));
-    for (dir, jar) in jars {
+    for jar in loader_jars.iter().chain(&game_jars) {
         if seen.insert(jar.key()) {
-            classpath.push(dir.join(&jar.path));
+            classpath.push(libraries_dir.join(&jar.path));
         }
     }
     let client_dir = util::minecraft_jar_path(&paths.root, &version.id);
@@ -138,7 +131,7 @@ pub fn build(
     let classpath = classpath.iter().map(|path| text(path)).collect::<Vec<_>>().join(separator);
 
     let natives = text(&util::natives_path(&paths.root, &version.id));
-    let libraries = text(loader_libraries_dir);
+    let libraries = text(&libraries_dir);
     let substitute = |value: String| {
         [
             ("${natives_directory}", natives.as_str()),
@@ -176,7 +169,7 @@ pub fn build(
         ("gameDir", text(&paths.game_dir)),
         ("versionType", "release".to_string()),
         ("version", version.id.clone()),
-        ("assetsDir", text(&util::assets_path(&paths.root, &version.id))),
+        ("assetsDir", text(&util::assets_path(&paths.root))),
         ("assetIndex", version.asset_index.id.clone()),
     ]
     .into_iter()

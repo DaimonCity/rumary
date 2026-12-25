@@ -12,8 +12,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::task::{self, JoinSet};
 
 const BUILDS_DIR: &str = "instances";
+/// Файлы с сервера, общие для всех сборок: `files/ab/<sha256>`.
+const STORE_DIR: &str = "files";
 /// Внутри папки сборки, чтобы переименование не пересекало границу дисков.
-/// Уже проверенные файлы отсюда не скачиваются заново после сбоя.
 const STAGING_DIR: &str = ".rumary-sync";
 const PARALLEL_DOWNLOADS: usize = 8;
 const DOWNLOAD_ATTEMPTS: u32 = 3;
@@ -123,13 +124,23 @@ pub fn build_dir(
     Ok(dir)
 }
 
-/// Приводит папку сборки к списку из `configuration`. Пока все файлы не скачаны
-/// и не проверены, сборка не меняется. `progress` получает число готовых
-/// загрузок и их общее число.
+pub fn store_dir(root: impl AsRef<Path>) -> PathBuf {
+    root.as_ref().join(STORE_DIR)
+}
+
+fn stored_path(store: &Path, sha256: &FileHash) -> PathBuf {
+    let hash = sha256.as_str();
+    store.join(&hash[..2]).join(hash)
+}
+
+/// Приводит папку сборки к списку из `configuration`. Файлы берёт из `store`,
+/// а недостающие туда скачивает. Пока все файлы не готовы и не проверены,
+/// сборка не меняется. `progress` получает число готовых файлов и их общее число.
 pub async fn sync(
     api: &ApiClient,
     configuration: GetConfigurationResponse,
     build_dir: PathBuf,
+    store: PathBuf,
     progress: impl Fn(usize, usize),
 ) -> SyncResult<SyncReport> {
     let manifest = Arc::new(Manifest::new(configuration)?);
@@ -156,8 +167,8 @@ pub async fn sync(
             done += 1;
             progress(done, total);
         }
-        let (api, manifest, staging) = (api.clone(), manifest.clone(), staging.clone());
-        tasks.spawn(async move { download(&api, &manifest.files[index], &staging).await });
+        let (api, manifest, store) = (api.clone(), manifest.clone(), store.clone());
+        tasks.spawn(async move { download(&api, &manifest.files[index], &store).await });
     }
     while !tasks.is_empty() {
         join_download(&mut tasks).await?;
@@ -165,7 +176,7 @@ pub async fn sync(
         progress(done, total);
     }
 
-    blocking(move || apply(&manifest, &outdated, &build_dir, &staging)).await
+    blocking(move || apply(&manifest, &outdated, &build_dir, &staging, &store)).await
 }
 
 async fn blocking<T: Send + 'static>(
@@ -184,7 +195,7 @@ async fn join_download(tasks: &mut JoinSet<SyncResult<()>>) -> SyncResult<()> {
     }
 }
 
-/// Номера файлов, которые нужно скачать, и папка для загрузок.
+/// Номера файлов, которые нужно заменить, и временная папка внутри сборки.
 fn prepare(manifest: &Manifest, build_dir: &Path) -> SyncResult<(Vec<usize>, PathBuf)> {
     for dir in &manifest.hard_dirs {
         resolve_dir(build_dir, dir.as_str())?;
@@ -209,12 +220,13 @@ fn prepare(manifest: &Manifest, build_dir: &Path) -> SyncResult<(Vec<usize>, Pat
     Ok((outdated, staging))
 }
 
-/// Удаляет лишнее из строгих папок и ставит скачанные файлы на место.
+/// Удаляет лишнее из строгих папок и ставит файлы из хранилища на место.
 fn apply(
     manifest: &Manifest,
     outdated: &[usize],
     build_dir: &Path,
     staging: &Path,
+    store: &Path,
 ) -> SyncResult<SyncReport> {
     let keys = |paths: &[BuildPath]| paths.iter().map(|path| path_key(path.as_str())).collect();
     let soft_dirs: HashSet<String> = keys(&manifest.soft_dirs);
@@ -229,21 +241,10 @@ fn apply(
         }
     }
 
-    let mut uses: HashMap<&FileHash, usize> = HashMap::new();
-    for &index in outdated {
-        *uses.entry(&manifest.files[index].sha256).or_default() += 1;
-    }
+    let ready = staging.join("ready");
     for &index in outdated {
         let file = &manifest.files[index];
-        let mut ready = staging.join(file.sha256.as_str());
-        let left = uses.entry(&file.sha256).or_default();
-        *left -= 1;
-        if *left > 0 {
-            // Это же содержимое нужно ещё по другому пути.
-            let copy = staging.join("copy");
-            fs::copy(&ready, &copy).map_err(io_error(&ready))?;
-            ready = copy;
-        }
+        place(&stored_path(store, &file.sha256), &ready, is_linkable(&file.path))?;
         // Пока шла загрузка, папку могли подменить ссылкой: проверяем ещё раз.
         let target = resolve(build_dir, file.path.as_str())?;
         if let Some(parent) = target.parent() {
@@ -253,9 +254,67 @@ fn apply(
         report.updated += 1;
     }
 
+    let outdated: HashSet<usize> = outdated.iter().copied().collect();
+    for (index, file) in manifest.files.iter().enumerate() {
+        if !outdated.contains(&index) && is_linkable(&file.path) {
+            // Не вышло — останется отдельная копия, сборке это не мешает.
+            let _ = share_existing(file, build_dir, &stored_path(store, &file.sha256), &ready);
+        }
+    }
+
     // Сборка уже готова, а остатки уберёт следующая синхронизация.
     let _ = fs::remove_dir_all(staging);
     Ok(report)
+}
+
+/// Моды и наборы ресурсов игра только читает, поэтому сборки могут делить один
+/// файл. Настройки она правит на месте: общая правка испортила бы другие сборки.
+fn is_linkable(path: &BuildPath) -> bool {
+    let extension = Path::new(path.as_str()).extension().unwrap_or_default();
+    ["jar", "zip"].iter().any(|known| extension.eq_ignore_ascii_case(known))
+}
+
+/// Кладёт файл из хранилища в `ready`: жёсткой ссылкой, а если нельзя — копией.
+fn place(stored: &Path, ready: &Path, link: bool) -> SyncResult<()> {
+    // Остаток прерванной синхронизации может быть ссылкой на другой общий файл.
+    match fs::remove_file(ready) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(io_error(ready)(err)),
+        _ => {}
+    }
+    if !link || fs::hard_link(stored, ready).is_err() {
+        fs::copy(stored, ready).map_err(io_error(stored))?;
+    }
+    Ok(())
+}
+
+/// Делает верный файл сборки общим: отдаёт его в хранилище, а если такой там уже
+/// есть, заменяет копию ссылкой.
+fn share_existing(
+    file: &BuildFile,
+    build_dir: &Path,
+    stored: &Path,
+    ready: &Path,
+) -> SyncResult<()> {
+    let target = resolve(build_dir, file.path.as_str())?;
+    if !target.is_file() {
+        return Ok(());
+    }
+    if !stored.exists() {
+        if let Some(parent) = stored.parent() {
+            fs::create_dir_all(parent).map_err(io_error(parent))?;
+        }
+        return fs::hard_link(&target, stored).map_err(io_error(stored));
+    }
+    if same_file::is_same_file(&target, stored).map_err(io_error(&target))? {
+        return Ok(());
+    }
+    // Где ссылок нет, копию менять не на что.
+    let _ = fs::remove_file(ready);
+    fs::hard_link(stored, ready).map_err(io_error(ready))?;
+    if has_content(ready, &file.sha256, file.size)? {
+        fs::rename(ready, &target).map_err(io_error(&target))?;
+    }
+    Ok(())
 }
 
 /// Путь внутри сборки. Символические ссылки среди родительских папок запрещены:
@@ -356,12 +415,12 @@ fn has_content(path: &Path, sha256: &FileHash, size: u64) -> SyncResult<bool> {
     Ok(hex::encode(hasher.finalize()) == sha256.as_str())
 }
 
-/// Скачивает проверенное содержимое в `staging/<sha256>`.
-async fn download(api: &ApiClient, file: &BuildFile, staging: &Path) -> SyncResult<()> {
-    let staged = staging.join(file.sha256.as_str());
+/// Скачивает проверенное содержимое в хранилище.
+async fn download(api: &ApiClient, file: &BuildFile, store: &Path) -> SyncResult<()> {
+    let stored = stored_path(store, &file.sha256);
     let mut attempt = 1;
     loop {
-        match download_once(api, file, &staged).await {
+        match download_once(api, file, &stored).await {
             Err(
                 SyncError::Corrupted(_)
                 | SyncError::Download { error: ApiError::Network(_), .. },
@@ -371,14 +430,14 @@ async fn download(api: &ApiClient, file: &BuildFile, staging: &Path) -> SyncResu
     }
 }
 
-async fn download_once(api: &ApiClient, file: &BuildFile, staged: &Path) -> SyncResult<()> {
+async fn download_once(api: &ApiClient, file: &BuildFile, stored: &Path) -> SyncResult<()> {
     let path = file.path.as_str();
     let download_error = |error| SyncError::Download { path: path.to_string(), error };
 
-    // Мог остаться от прерванной синхронизации.
+    // Мог остаться от другой сборки или прерванной синхронизации.
     let is_ready = blocking({
-        let (staged, sha256, size) = (staged.to_path_buf(), file.sha256.clone(), file.size);
-        move || has_content(&staged, &sha256, size)
+        let (stored, sha256, size) = (stored.to_path_buf(), file.sha256.clone(), file.size);
+        move || has_content(&stored, &sha256, size)
     })
     .await?;
     if is_ready {
@@ -386,7 +445,10 @@ async fn download_once(api: &ApiClient, file: &BuildFile, staged: &Path) -> Sync
     }
 
     let mut response = api.get(&file.url).await.map_err(download_error)?;
-    let part = staged.with_extension("part");
+    if let Some(parent) = stored.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(io_error(parent))?;
+    }
+    let part = stored.with_extension("part");
     let mut output = tokio::fs::File::create(&part).await.map_err(io_error(&part))?;
     let mut hasher = Sha256::new();
     let mut size = 0;
@@ -405,7 +467,7 @@ async fn download_once(api: &ApiClient, file: &BuildFile, staged: &Path) -> Sync
     if size != file.size || hex::encode(hasher.finalize()) != file.sha256.as_str() {
         return Err(SyncError::Corrupted(path.to_string()));
     }
-    tokio::fs::rename(&part, staged).await.map_err(io_error(staged))
+    tokio::fs::rename(&part, stored).await.map_err(io_error(stored))
 }
 
 fn io_error(path: &Path) -> impl Fn(io::Error) -> SyncError {

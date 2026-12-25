@@ -1,21 +1,28 @@
 use crate::app::AppState;
 use crate::launch::JarFile;
+use crate::layout;
 use crate::result::UtilResult;
 use crate::util;
 use crate::util::HashAlgo;
+use crate::validation::ValidationService;
 use reqwest::{IntoUrl, StatusCode};
 use reqwest_middleware::ClientWithMiddleware;
 use rumary_dto::domain::launcher::ChosenVersion;
-use rumary_dto::mojang::dto::response::{AssetJson, Library, VersionJson, VersionManifest};
+use rumary_dto::domain::launcher::state::OsType;
+use rumary_dto::mojang::dto::response::{AssetJson, VersionJson, VersionManifest};
 use sha1::{Digest, Sha1};
-use std::error::Error;
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
 use tokio::fs;
+use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
 pub const MANIFEST_URL: &str = "https://launchermeta.mojang.com/mc/game/version_manifest.json";
 const RESOURCES_URL: &str = "https://resources.download.minecraft.net";
+
+/// Ассеты и библиотеки общие для всех версий, поэтому загрузки идут по очереди:
+/// две сразу писали бы в один и тот же временный файл.
+pub static SHARED_FILES: Mutex<()> = Mutex::const_new(());
 
 impl AppState {
     pub fn download_manifest(&self) {
@@ -31,49 +38,20 @@ impl AppState {
         });
     }
 
-    pub fn download_minecraft_version(&mut self, version_json: Arc<VersionJson>) {
-        let reqwest_client = self.reqwest_client.clone();
-
+    pub fn download_minecraft_version(&mut self, version_json: VersionJson) {
         self.status = util::t(&self.translator, "downloading_version");
         let tx = self.channels.status.0.clone();
-
+        let client = self.reqwest_client.clone();
         let root_path = self.config.root_path.clone();
-        let Some(ver) = self.get_selected_version_name() else {
-            return;
-        };
-
-        let libs_path = util::get_libraries_path(&root_path, &ver);
-        drop(ver);
+        let os = self.os;
 
         self.rt.spawn(async move {
-            let version_json_path = util::version_json_path(root_path.as_str(), &version_json.id);
-
-            let libs = version_json.libraries.clone();
-
-            let assets_task = download_assets(&reqwest_client, &root_path, &version_json);
-            let libs_task = download_libs_task(&reqwest_client, libs_path, libs);
-            let mc_task = download_minecraft_jar(&reqwest_client, &root_path, &version_json);
-            // let version_json_save_task = util::save_json(version_json_path, version_json.clone());
-            let version_json_save_task = util::save_serde(version_json_path, version_json.clone());
-
-            let (mc_res, lib_res, assets_res, version_json_save_res) =
-                tokio::join!(mc_task, libs_task, assets_task, version_json_save_task);
-
-            if let Err(e) = mc_res {
-                eprintln!("minecraft_task  error: {e}");
-            }
-            if let Err(e) = lib_res {
-                eprintln!("libs_task  error: {e}");
-            }
-            if let Err(e) = assets_res {
-                eprintln!("assets_task error: {e}");
-            }
-
-            if let Err(e) = version_json_save_res {
-                eprintln!("version_json_save_task error: {e}");
-            }
-
-            let _ = tx.send("Version downloaded!".to_string());
+            let id = version_json.id.clone();
+            let status = match download_version(&client, version_json, &root_path, os).await {
+                Ok(()) => "Version downloaded!".to_string(),
+                Err(err) => format!("Minecraft {id}: {err}"),
+            };
+            let _ = tx.send(status);
         });
     }
 
@@ -113,33 +91,18 @@ pub async fn get_assets_json<U: IntoUrl>(
     Ok(assets_json)
 }
 
-async fn download_libs_task<P: AsRef<Path>>(
+async fn download_version(
     client: &ClientWithMiddleware,
-    root_lib_path: P,
-    libs: Vec<Library>,
+    version_json: VersionJson,
+    root_path: &str,
+    os: OsType,
 ) -> UtilResult<()> {
-    for lib in libs {
-        let artifact = lib.downloads.unwrap().artifact.unwrap();
-        let url = artifact.url;
-        let lib_path = artifact.path.unwrap();
-        let full_path = root_lib_path.as_ref().join(&lib_path);
-
-        download_lib(client, &full_path, &url).await?;
-    }
-    println!("libs finished");
-
-    Ok(())
-}
-
-pub async fn download_lib<U: IntoUrl, P: AsRef<Path>>(
-    client: &ClientWithMiddleware,
-    lib_path: P,
-    url: U,
-) -> UtilResult<()> {
-    let bytes = util::download_file(client, url).await?;
-    util::save_file(lib_path, &bytes).await?;
-
-    Ok(())
+    let _guard = SHARED_FILES.lock().await;
+    layout::migrate(Path::new(root_path)).await;
+    let service = ValidationService::for_version(client, version_json, root_path, os).await?;
+    service.validate_version().await?;
+    let path = util::version_json_path(root_path, &service.version_json.id);
+    util::save_serde(path, service.version_json.clone()).await
 }
 
 /// Скачивает недостающие и повреждённые библиотеки в `dir`.
@@ -221,136 +184,29 @@ pub async fn published_sha1(
     Ok(Some(sha1.to_string()))
 }
 
-pub async fn download_minecraft_jar<P: AsRef<Path>>(
+/// Скачивает в `dir` недостающие и повреждённые ассеты.
+pub async fn fetch_assets(
     client: &ClientWithMiddleware,
-    client_path: P,
-    version_json: &VersionJson,
+    dir: &Path,
+    assets: &AssetJson,
 ) -> UtilResult<()> {
-    let client = client.clone();
-    let url = version_json.downloads.client.url.clone();
-
-    let local_path = client_path.as_ref().join("versions").join(&version_json.id);
-
+    // Одинаковые файлы под разными именами скачиваем один раз.
+    let hashes: HashSet<&str> = assets.objects.values().map(|asset| asset.hash.as_str()).collect();
     let mut set = JoinSet::new();
-
-    set.spawn(async move {
-        if !local_path.exists() {
-            fs::create_dir_all(&local_path).await?;
-        }
-        let bytes = util::download_file(&client, url).await?;
-        let file_path = local_path.join("client.jar");
-        util::save_file(file_path, &bytes).await?;
-        Ok::<(), Box<dyn Error + Send + Sync>>(())
-    });
-
-    while let Some(res) = set.join_next().await {
-        res??; // Распаковываем результат выполнения и возможную ошибку внутри
-    }
-
-    println!("minecraft jar finished");
-
-    Ok(())
-}
-
-pub async fn download_assets_json<P: AsRef<Path>>(
-    client: &ClientWithMiddleware,
-    file_path: P,
-    version_json: &VersionJson,
-) -> UtilResult<()> {
-    if let Some(parent) = file_path.as_ref().parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let mut set = JoinSet::new();
-    let url = version_json.asset_index.url.clone();
-    let client = client.clone();
-    let copy = file_path.as_ref().to_path_buf();
-    let file_path = file_path.as_ref().to_path_buf();
-
-    set.spawn(async move {
-        let bytes = util::download_file(&client, url).await?;
-
-        let json: Arc<AssetJson> = Arc::new(serde_json::from_slice(&bytes)?);
-        util::save_serde(&file_path, json).await?;
-        Ok::<(), Box<dyn Error + Send + Sync>>(())
-    });
-
-    while let Some(res) = set.join_next().await {
-        println!("assets_json: {}", copy.display());
-        res??; // Распаковываем результат выполнения и возможную ошибку внутри
-    }
-
-    println!("assets_json finished");
-
-    Ok(())
-}
-
-async fn download_assets<P: AsRef<Path>>(
-    client: &ClientWithMiddleware,
-    root_path: P,
-    version_json: &VersionJson,
-) -> UtilResult<()> {
-    let path = util::assets_json_path(
-        root_path.as_ref(),
-        &version_json.id,
-        &version_json.asset_index.id,
-    );
-
-    if !path.exists() {
-        download_assets_json(client, &path, version_json).await?;
-    }
-
-    if !path.exists() {
-        return Err("failed to download asset".into());
-    }
-
-    let json: AssetJson = util::read_json(path).await?;
-
-    let mut set = JoinSet::new();
-
-    for (_, res) in json.objects {
-        let client = client.clone();
-
-        let id = version_json.id.clone();
-        let root_path = root_path.as_ref().to_path_buf();
-        let hash = res.hash.clone();
-
-        set.spawn(async move {
-            download_asset(&client, root_path, &id, &hash).await?;
-            Ok::<(), Box<dyn Error + Send + Sync>>(())
-        });
-
-        if set.len() > 20
+    for hash in hashes {
+        let prefix = hash.get(..2).ok_or("invalid asset hash")?;
+        let path = dir.join(prefix).join(hash);
+        let url = format!("{RESOURCES_URL}/{prefix}/{hash}");
+        let (client, hash) = (client.clone(), hash.to_string());
+        set.spawn(async move { fetch_verified(&client, &path, &url, Some(&hash)).await });
+        if set.len() > 50
             && let Some(res) = set.join_next().await
         {
             res??;
         }
     }
-
     while let Some(res) = set.join_next().await {
-        res??; // Распаковываем результат выполнения и возможную ошибку внутри
+        res??;
     }
-
-    println!("assets finished");
-    Ok(())
-}
-
-pub async fn download_asset<P: AsRef<Path>>(
-    client: &ClientWithMiddleware,
-    root_path: P,
-    version: &str,
-    hash: &str,
-) -> UtilResult<()> {
-    let client = client.clone();
-
-    let dir_name = &hash[0..2];
-    let local_path = util::objects_path(root_path, version);
-    let file_path = local_path.join(dir_name).join(hash);
-
-    let url = format!("{}/{}/{}", RESOURCES_URL, dir_name, hash);
-
-    let bytes = util::download_file(&client, &url).await?;
-    util::save_file(file_path, bytes.as_ref()).await?;
-
-    println!("asset {hash} finished");
     Ok(())
 }

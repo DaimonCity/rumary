@@ -1,11 +1,14 @@
 use crate::api_client::{ApiClient, ApiError, LoginStep};
 use crate::app::AppState;
 use crate::i18n::Translator;
+use crate::loader;
+use crate::player::Player;
 use crate::sync::{self, SyncError, SyncReport};
+use crate::ui::{LaunchError, prepare_game};
 use rumary_dto::domain::api::Loader;
 use rumary_dto::domain::api::value_object::version::Version;
+use rumary_dto::domain::launcher::MinecraftLaunchArgs;
 use rumary_dto::dto::api::response::{GetConfigurationResponse, GetInstanceResponse};
-use std::path::PathBuf;
 use std::sync::mpsc;
 use uuid::Uuid;
 
@@ -18,22 +21,25 @@ pub enum BuildEvent {
     Instances(Vec<GetInstanceResponse>),
     Configurations { instance_id: Uuid, configurations: Vec<GetConfigurationResponse> },
     RequestFailed(ApiError),
+    /// Что происходит сейчас, уже на языке игрока.
+    SyncStage(String),
     SyncProgress { done: usize, total: usize },
-    Synced { report: SyncReport, launch: Option<Launch> },
+    Synced { report: SyncReport, launch: Option<MinecraftLaunchArgs> },
     SyncFailed(SyncFailure),
-}
-
-/// Что запустить после синхронизации.
-pub struct Launch {
-    pub version: String,
-    pub loader: String,
-    pub loader_version: Option<String>,
-    pub game_dir: PathBuf,
 }
 
 pub enum SyncFailure {
     Api(ApiError),
     Sync(SyncError),
+    Launch(LaunchError),
+    /// Без загрузчика игра запустилась бы без модов сборки.
+    UnknownLoader(String),
+}
+
+impl From<LaunchError> for SyncFailure {
+    fn from(err: LaunchError) -> Self {
+        Self::Launch(err)
+    }
 }
 
 impl From<ApiError> for SyncFailure {
@@ -134,7 +140,8 @@ impl AppState {
         self.fetch_configurations();
     }
 
-    /// Синхронизирует выбранную конфигурацию и при `launch` запускает игру.
+    /// Сначала загружает игру и загрузчик сборки, потом файлы конфигурации,
+    /// и при `launch` запускает игру.
     pub(crate) fn sync_build(&mut self, launch: bool) {
         if self.syncing || self.launching {
             return;
@@ -145,33 +152,62 @@ impl AppState {
             self.status = self.translator.t("configuration_not_selected");
             return;
         };
-        let configuration_id = configuration.id;
-        let instance_dir = instance.dir_name.clone();
-        let (version, loader) = (instance.version.clone(), instance.loader.clone());
-        let loader_version = instance.loader_version.clone();
+        let (instance_id, configuration_id) = (instance.id, configuration.id);
         let root_path = self.config.root_path.clone();
+        let (client, os) = (self.reqwest_client.clone(), self.os);
+        let [downloading, installing, checking] =
+            ["downloading_game", "installing_loader", "checking_files"]
+                .map(|key| self.translator.t(key));
 
         self.syncing = true;
-        self.status = self.translator.t("checking_files");
+        self.status = checking.clone();
         let (tx, api) = self.build_context();
         self.rt.spawn(async move {
+            let stage = |text| {
+                let _ = tx.send(BuildEvent::SyncStage(text));
+            };
             let run = async {
-                // Состав мог измениться с тех пор, как загрузили список.
+                // До загрузок: без имени игру всё равно не запустить.
+                let player = match launch {
+                    true => Some(Player::from_account(&api).await.map_err(LaunchError::Player)?),
+                    false => None,
+                };
+
+                // Сборка и её состав могли измениться с тех пор, как загрузили список.
+                let instance = api.instance(instance_id).await?;
+                let loader = parse_loader(&instance.loader, instance.loader_version.as_deref())
+                    .ok_or_else(|| {
+                        let version = instance.loader_version.as_deref().unwrap_or_default();
+                        let loader = format!("{} {version}", instance.loader);
+                        SyncFailure::UnknownLoader(loader.trim_end().to_string())
+                    })?;
+                stage(downloading.replace("{version}", &instance.version));
+                let on_install =
+                    || stage(installing.replace("{loader}", &loader::title(&loader)));
+                let game =
+                    prepare_game(&client, &root_path, os, &instance.version, &loader, on_install)
+                        .await?;
+
+                stage(checking);
                 let configuration = api.configuration(configuration_id).await?;
-                let game_dir = sync::build_dir(root_path, &instance_dir, &configuration.dir_name)?;
-                let report = sync::sync(&api, configuration, game_dir.clone(), |done, total| {
+                let game_dir =
+                    sync::build_dir(&game.root, &instance.dir_name, &configuration.dir_name)?;
+                let store = sync::store_dir(&game.root);
+                let progress = |done, total| {
                     if total > 0 {
                         let _ = tx.send(BuildEvent::SyncProgress { done, total });
                     }
-                })
-                .await?;
-                Ok((report, game_dir))
+                };
+                let report =
+                    sync::sync(&api, configuration, game_dir.clone(), store, progress).await?;
+                let launch = match player {
+                    Some(player) => Some(game.launch_args(game_dir, &player, os).await?),
+                    None => None,
+                };
+                Ok((report, launch))
             };
             let event = match run.await {
-                Ok((report, game_dir)) => BuildEvent::Synced {
-                    report,
-                    launch: launch.then_some(Launch { version, loader, loader_version, game_dir }),
-                },
+                Ok((report, launch)) => BuildEvent::Synced { report, launch },
                 Err(err) => BuildEvent::SyncFailed(err),
             };
             let _ = tx.send(event);
@@ -253,6 +289,7 @@ impl AppState {
                 }
             }
             BuildEvent::RequestFailed(err) => self.show_api_error(&err),
+            BuildEvent::SyncStage(text) => self.status = text,
             BuildEvent::SyncProgress { done, total } => {
                 self.status = format!("{} {done}/{total}", self.translator.t("downloading_files"));
             }
@@ -263,19 +300,8 @@ impl AppState {
                     .t("build_ready")
                     .replace("{updated}", &report.updated.to_string())
                     .replace("{removed}", &report.removed.to_string());
-                if let Some(launch) = launch {
-                    match parse_loader(&launch.loader, launch.loader_version.as_deref()) {
-                        Some(loader) => {
-                            self.prelude_play(launch.version, loader, Some(launch.game_dir));
-                        }
-                        // Без загрузчика игра запустилась бы без модов сборки.
-                        None => {
-                            let version = launch.loader_version.unwrap_or_default();
-                            let loader = format!("{} {version}", launch.loader);
-                            let text = self.translator.t("loader_unsupported");
-                            self.status = text.replace("{loader}", loader.trim_end());
-                        }
-                    }
+                if let Some(args) = launch {
+                    self.run_game(&args);
                 }
             }
             BuildEvent::SyncFailed(err) => {
@@ -284,6 +310,11 @@ impl AppState {
                     SyncFailure::Api(err) => self.show_api_error(&err),
                     SyncFailure::Sync(err) => {
                         self.status = sync_error_text(&self.translator, &err);
+                    }
+                    SyncFailure::Launch(err) => self.show_launch_error(err),
+                    SyncFailure::UnknownLoader(loader) => {
+                        let text = self.translator.t("loader_unsupported");
+                        self.status = text.replace("{loader}", &loader);
                     }
                 }
             }

@@ -5012,6 +5012,7 @@ dependencies = [
  "reqwest-retry",
  "rumary-dto",
  "rust-embed",
+ "same-file",
  "semver",
  "serde",
  "serde_json",

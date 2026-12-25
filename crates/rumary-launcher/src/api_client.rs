@@ -187,6 +187,10 @@ impl ApiClient {
         read_json(self.get("/api/v1/instances").await?).await
     }
 
+    pub async fn instance(&self, id: Uuid) -> ApiResult<GetInstanceResponse> {
+        read_json(self.get(&format!("/api/v1/instance/{id}")).await?).await
+    }
+
     pub async fn configurations(
         &self,
         instance_id: Uuid,

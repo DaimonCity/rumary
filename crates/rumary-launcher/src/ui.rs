@@ -1,5 +1,7 @@
 use crate::app::AppState;
+use crate::download::SHARED_FILES;
 use crate::launch::{self, BOOTSTRAP_JAR, LaunchPaths};
+use crate::layout;
 use crate::loader::{self, LoaderProfile};
 use crate::player::{Player, PlayerError};
 use crate::distribution;
@@ -13,7 +15,7 @@ use rumary_dto::domain::launcher::state::OsType;
 use rumary_dto::domain::launcher::{ChosenVersion, MinecraftLaunchArgs};
 use rumary_dto::mojang::dto::response::{VersionJson, VersionManifest};
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -34,57 +36,50 @@ impl AppState {
         self.translator.set_language(lang);
     }
 
-    /// Без `game_dir` игра использует общую папку версии.
-    pub(crate) fn prelude_play(
-        &mut self,
-        version: String,
-        loader: Loader,
-        game_dir: Option<PathBuf>,
-    ) {
-        if self.launching {
+    /// Запускает игру без сборки, в общей папке версии.
+    fn prelude_play(&mut self, version: String) {
+        if self.launching || self.syncing {
             return;
         }
         self.launching = true;
         self.status = util::t(&self.translator, "launching");
 
         let tx = self.channels.launch.0.clone();
-        let status = self.channels.status.0.clone();
-        let installing = util::t(&self.translator, "installing_loader")
-            .replace("{loader}", &loader::title(&loader));
         let client = self.reqwest_client.clone();
         let os = self.os;
         let api = self.signed_in.then(|| self.api.clone());
         let config = self.config.clone();
 
         self.rt.spawn(async move {
-            // До загрузок: без имени игру всё равно не запустить.
-            let player = match &api {
-                Some(api) => Player::from_account(api).await,
-                None => Player::from_config(&config),
-            };
-            let player = match player {
-                Ok(player) => player,
-                Err(err) => {
-                    let _ = tx.send(Err(LaunchError::Player(err)));
-                    return;
+            let run = async {
+                // До загрузок: без имени игру всё равно не запустить.
+                let player = match &api {
+                    Some(api) => Player::from_account(api).await,
+                    None => Player::from_config(&config),
                 }
+                .map_err(LaunchError::Player)?;
+                let game =
+                    prepare_game(&client, &config.root_path, os, &version, &Loader::Vanilla, || {})
+                        .await?;
+                let game_dir = util::game_path(&game.root, &version);
+                game.launch_args(game_dir, &player, os).await
             };
-            let on_install = || {
-                let _ = status.send(installing);
-            };
-            let result =
-                prepare_game(&client, &config.root_path, os, &version, &loader, game_dir, on_install)
-                    .await
-                    .and_then(|(version, profile, paths)| {
-                        Ok(launch::build(&version, profile.as_ref(), &paths, &player, os)?)
-                    });
-            let _ = tx.send(
-                result.map_err(|err| LaunchError::Game(format!("Minecraft {version}: {err}"))),
-            );
+            let _ = tx.send(run.await);
         });
     }
 
-    fn run_game(&mut self, args: &MinecraftLaunchArgs) {
+    pub(crate) fn show_launch_error(&mut self, err: LaunchError) {
+        match err {
+            LaunchError::Player(PlayerError::Api(err)) => self.show_api_error(&err),
+            LaunchError::Player(PlayerError::InvalidName(name)) => {
+                let text = util::t(&self.translator, "invalid_player_name");
+                self.status = text.replace("{name}", &name);
+            }
+            LaunchError::Game(err) => self.status = err,
+        }
+    }
+
+    pub(crate) fn run_game(&mut self, args: &MinecraftLaunchArgs) {
         let mut command = launch::java_command(args);
         println!("{command:?}");
         match command.spawn() {
@@ -153,40 +148,78 @@ impl AppState {
     }
 }
 
-/// Докачивает игру и загрузчик. Возвращает всё, из чего собирается команда запуска.
-async fn prepare_game(
+/// Скачанные игра и загрузчик.
+pub(crate) struct Game {
+    /// Абсолютный: игра работает из папки сборки.
+    pub root: PathBuf,
+    version: Arc<VersionJson>,
+    loader: Option<LoaderProfile>,
+}
+
+impl Game {
+    pub async fn launch_args(
+        &self,
+        game_dir: PathBuf,
+        player: &Player,
+        os: OsType,
+    ) -> Result<MinecraftLaunchArgs, LaunchError> {
+        let error = |err| game_error(&self.version.id, err);
+        tokio::fs::create_dir_all(&game_dir).await.map_err(|err| error(err.into()))?;
+        let paths = LaunchPaths { root: self.root.clone(), game_dir };
+        launch::build(&self.version, self.loader.as_ref(), &paths, player, os)
+            .map_err(|err| error(err.into()))
+    }
+}
+
+fn game_error(version: &str, err: Box<dyn std::error::Error + Send + Sync>) -> LaunchError {
+    LaunchError::Game(format!("Minecraft {version}: {err}"))
+}
+
+/// Докачивает игру и загрузчик в общие папки.
+pub(crate) async fn prepare_game(
     client: &ClientWithMiddleware,
     root_path: &str,
     os: OsType,
     version: &str,
     loader: &Loader,
-    game_dir: Option<PathBuf>,
     on_install: impl FnOnce(),
-) -> UtilResult<(Arc<VersionJson>, Option<LoaderProfile>, LaunchPaths)> {
+) -> Result<Game, LaunchError> {
+    let _guard = SHARED_FILES.lock().await;
+    download_game(client, root_path, os, version, loader, on_install)
+        .await
+        .map_err(|err| game_error(version, err))
+}
+
+async fn download_game(
+    client: &ClientWithMiddleware,
+    root_path: &str,
+    os: OsType,
+    version: &str,
+    loader: &Loader,
+    on_install: impl FnOnce(),
+) -> UtilResult<Game> {
     let root = std::path::absolute(root_path)?;
+    layout::migrate(&root).await;
     let url = AppState::get_version_url(client, version).await?;
     let service = ValidationService::new(client, url, &root, os).await?;
     service.validate_version().await?;
 
-    let loader_dir = loader::loader_dir(&root, version, loader);
-    let profile = loader::prepare(client, &loader_dir, version, loader, on_install).await?;
+    let dir = loader::loader_dir(&root, version, loader);
+    let libraries = util::libraries_path(&root);
+    let profile = loader::prepare(client, &dir, &libraries, version, loader, on_install).await?;
 
-    let paths = LaunchPaths {
-        game_dir: match game_dir {
-            Some(dir) => std::path::absolute(dir)?,
-            None => util::game_path(&root, version),
-        },
-        loader_libraries: profile.is_some().then(|| loader::libraries_dir(&loader_dir)),
-        root,
-    };
+    save_bootstrap(&root).await?;
+    tokio::fs::create_dir_all(util::natives_path(&root, version)).await?;
+    Ok(Game { root, version: service.version_json, loader: profile })
+}
+
+async fn save_bootstrap(root: &Path) -> UtilResult<()> {
     // Уже запущенная игра держит этот файл открытым, зря его не переписываем.
-    let bootstrap = paths.root.join(BOOTSTRAP_JAR);
+    let bootstrap = root.join(BOOTSTRAP_JAR);
     if tokio::fs::read(&bootstrap).await.ok().as_deref() != Some(BOOTSTRAP) {
         util::save_file(&bootstrap, BOOTSTRAP).await?;
     }
-    tokio::fs::create_dir_all(&paths.game_dir).await?;
-    tokio::fs::create_dir_all(util::natives_path(&paths.root, version)).await?;
-    Ok((service.version_json, profile, paths))
+    Ok(())
 }
 
 pub fn wire_callbacks(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
@@ -300,7 +333,7 @@ pub fn wire_callbacks(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
                 if state.current_configuration().is_some() {
                     state.sync_build(true);
                 } else if let Some(version) = state.get_selected_version_name() {
-                    state.prelude_play(version, Loader::Vanilla, None);
+                    state.prelude_play(version);
                 }
                 window.set_status_text(state.status.clone().into());
             }
@@ -426,8 +459,7 @@ pub fn process_channels(ui: &AppWindow, state: &mut AppState) {
         //
         // let validation = ValidationService::new(&client, "https://a.com", &root_path);
 
-        let minecraft = Arc::new(minecraft);
-        state.download_minecraft_version(minecraft.clone());
+        state.download_minecraft_version(minecraft);
     }
 
     while let Ok(status) = state.channels.status.1.try_recv() {
@@ -437,12 +469,7 @@ pub fn process_channels(ui: &AppWindow, state: &mut AppState) {
         state.launching = false;
         match command {
             Ok(args) => state.run_game(&args),
-            Err(LaunchError::Player(PlayerError::Api(err))) => state.show_api_error(&err),
-            Err(LaunchError::Player(PlayerError::InvalidName(name))) => {
-                let text = util::t(&state.translator, "invalid_player_name");
-                state.status = text.replace("{name}", &name);
-            }
-            Err(LaunchError::Game(err)) => state.status = err,
+            Err(err) => state.show_launch_error(err),
         }
     }
 

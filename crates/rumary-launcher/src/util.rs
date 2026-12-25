@@ -20,17 +20,13 @@ pub fn t(trans: &Translator, key: &str) -> String {
     trans.t(key)
 }
 
-pub fn assets_json_path<P: AsRef<Path>>(root_path: P, version: &str, asset_index: &str) -> PathBuf {
-    root_path
-        .as_ref()
-        .join("assets")
-        .join(version)
-        .join("indexes")
-        .join(format!("{}.json", asset_index))
+pub fn assets_json_path<P: AsRef<Path>>(root_path: P, asset_index: &str) -> PathBuf {
+    assets_path(root_path).join("indexes").join(format!("{asset_index}.json"))
 }
 
-pub fn get_libraries_path<P: AsRef<Path>>(root_path: P, version: &str) -> PathBuf {
-    root_path.as_ref().join("libraries").join(version)
+/// Библиотеки игры и загрузчиков вместе: версия входит в путь Maven.
+pub fn libraries_path<P: AsRef<Path>>(root_path: P) -> PathBuf {
+    root_path.as_ref().join("libraries")
 }
 
 pub fn version_json_path<P: AsRef<Path>>(root_path: P, version: &str) -> PathBuf {
@@ -45,16 +41,13 @@ pub fn versions_path<P: AsRef<Path>>(root_path: P, version: &str) -> PathBuf {
     root_path.as_ref().join("versions").join(version)
 }
 
-pub fn objects_path<P: AsRef<Path>>(root_path: P, version: &str) -> PathBuf {
-    root_path
-        .as_ref()
-        .join("assets")
-        .join(version)
-        .join("objects")
+/// Ассеты всех версий игры, имя файла — его SHA-1.
+pub fn objects_path<P: AsRef<Path>>(root_path: P) -> PathBuf {
+    assets_path(root_path).join("objects")
 }
 
-pub fn assets_path<P: AsRef<Path>>(root_path: P, version: &str) -> PathBuf {
-    root_path.as_ref().join("assets").join(version)
+pub fn assets_path<P: AsRef<Path>>(root_path: P) -> PathBuf {
+    root_path.as_ref().join("assets")
 }
 
 pub fn game_path<P: AsRef<Path>>(root_path: P, version: &str) -> PathBuf {
