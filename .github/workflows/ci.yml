@@ -1,0 +1,89 @@
+name: CI
+
+on: push
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:18.3
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust # та же версия, что в Dockerfile
+        run: |
+          rustup toolchain install 1.94 --profile minimal
+          rustup default 1.94
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Slint build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev
+      - name: Build
+        run: cargo build --workspace --all-targets --locked
+      - name: Test # --include-ignored: тесты с PostgreSQL помечены ignored
+        run: cargo test --workspace --locked -- --include-ignored
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
+
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:18.3
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build image
+        run: docker build -t rumary-api:ci .
+      - name: Start image and check /health
+        run: |
+          docker run -d --name api --network host \
+            -e DB_HOST=localhost -e DB_PASSWORD=postgres \
+            -e JWT_SECRET=ci-only-jwt-secret \
+            -e TOTP_SECRET=0123456789abcdef0123456789abcdef \
+            rumary-api:ci
+          curl --fail --silent --show-error --retry 15 --retry-delay 1 --retry-all-errors \
+            http://localhost:3000/health || { docker logs api; exit 1; }
