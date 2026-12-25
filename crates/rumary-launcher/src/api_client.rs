@@ -4,7 +4,8 @@ use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
 use reqwest_retry::{RetryTransientMiddleware, policies::ExponentialBackoff};
 use rumary_dto::dto::api::request::{LoginRequest, TotpLoginRequest};
 use rumary_dto::dto::api::response::{
-    GetConfigurationResponse, GetInstanceResponse, TokenResponse, TotpRequiredResponse,
+    GetConfigurationResponse, GetInstanceResponse, ProfileResponse, TokenResponse,
+    TotpRequiredResponse,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -176,6 +177,10 @@ impl ApiClient {
             Err(ApiError::SignedOut) => Ok(()),
             result => result,
         }
+    }
+
+    pub async fn profile(&self) -> ApiResult<ProfileResponse> {
+        read_json(self.get("/api/v1/users/me").await?).await
     }
 
     pub async fn instances(&self) -> ApiResult<Vec<GetInstanceResponse>> {

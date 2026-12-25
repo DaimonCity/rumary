@@ -2095,6 +2095,26 @@ mod tests {
         }
     }
 
+    /// Лаунчер передаёт отсюда ник и id в игру, поэтому они нужны и обычному игроку.
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn profile_has_account_id_and_nickname() {
+        let server = Server::start().await;
+        let (user, login) = new_user(&server.state, "user").await;
+        let payload = LoginRequest { login: login.clone(), password: PASSWORD.to_string() };
+        let LoginOutcome::Tokens(tokens) =
+            server.state.auth.login(payload, &server.state.totp).await.unwrap()
+        else {
+            unreachable!()
+        };
+        let profile = server.json("/api/v1/users/me", &tokens.access_token).await;
+        let profile: ProfileResponse = serde_json::from_value(profile).unwrap();
+        let stored = server.state.user_profile.get(user.id).await.unwrap();
+        assert_eq!(profile.id, *user.id);
+        assert_eq!(profile.login, login);
+        assert_eq!(profile.nickname, stored.nickname.as_str());
+    }
+
     #[tokio::test]
     #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
     async fn builds_share_stored_files() {

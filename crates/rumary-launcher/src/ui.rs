@@ -1,6 +1,7 @@
 use crate::app::AppState;
 use crate::launch::{self, BOOTSTRAP_JAR, LaunchPaths};
-use crate::loader;
+use crate::loader::{self, LoaderProfile};
+use crate::player::{Player, PlayerError};
 use crate::result::UtilResult;
 use crate::util;
 use crate::validation::ValidationService;
@@ -8,7 +9,7 @@ use reqwest_middleware::ClientWithMiddleware;
 use rumary_dto::domain::api::Loader;
 use rumary_dto::domain::launcher::state::OsType;
 use rumary_dto::domain::launcher::{ChosenVersion, MinecraftLaunchArgs};
-use rumary_dto::mojang::dto::response::VersionManifest;
+use rumary_dto::mojang::dto::response::{VersionJson, VersionManifest};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -16,6 +17,11 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 slint::include_modules!();
+
+pub enum LaunchError {
+    Player(PlayerError),
+    Game(String),
+}
 
 /// Едет внутри лаунчера: рядом с игрой его больше некому положить.
 const BOOTSTRAP: &[u8] =
@@ -44,16 +50,35 @@ impl AppState {
         let installing = util::t(&self.translator, "installing_loader")
             .replace("{loader}", &loader::title(&loader));
         let client = self.reqwest_client.clone();
-        let root_path = self.config.root_path.clone();
         let os = self.os;
+        let api = self.signed_in.then(|| self.api.clone());
+        let config = self.config.clone();
 
         self.rt.spawn(async move {
+            // До загрузок: без имени игру всё равно не запустить.
+            let player = match &api {
+                Some(api) => Player::from_account(api).await,
+                None => Player::from_config(&config),
+            };
+            let player = match player {
+                Ok(player) => player,
+                Err(err) => {
+                    let _ = tx.send(Err(LaunchError::Player(err)));
+                    return;
+                }
+            };
             let on_install = || {
                 let _ = status.send(installing);
             };
-            let command =
-                prepare_game(&client, &root_path, os, &version, &loader, game_dir, on_install);
-            let _ = tx.send(command.await.map_err(|err| format!("Minecraft {version}: {err}")));
+            let result =
+                prepare_game(&client, &config.root_path, os, &version, &loader, game_dir, on_install)
+                    .await
+                    .and_then(|(version, profile, paths)| {
+                        Ok(launch::build(&version, profile.as_ref(), &paths, &player, os)?)
+                    });
+            let _ = tx.send(
+                result.map_err(|err| LaunchError::Game(format!("Minecraft {version}: {err}"))),
+            );
         });
     }
 
@@ -90,7 +115,7 @@ impl AppState {
     }
 }
 
-/// Докачивает игру и загрузчик и собирает команду запуска.
+/// Докачивает игру и загрузчик. Возвращает всё, из чего собирается команда запуска.
 async fn prepare_game(
     client: &ClientWithMiddleware,
     root_path: &str,
@@ -99,7 +124,7 @@ async fn prepare_game(
     loader: &Loader,
     game_dir: Option<PathBuf>,
     on_install: impl FnOnce(),
-) -> UtilResult<MinecraftLaunchArgs> {
+) -> UtilResult<(Arc<VersionJson>, Option<LoaderProfile>, LaunchPaths)> {
     let root = std::path::absolute(root_path)?;
     let url = AppState::get_version_url(client, version).await?;
     let service = ValidationService::new(client, url, &root, os).await?;
@@ -123,7 +148,7 @@ async fn prepare_game(
     }
     tokio::fs::create_dir_all(&paths.game_dir).await?;
     tokio::fs::create_dir_all(util::natives_path(&paths.root, version)).await?;
-    Ok(launch::build(&service.version_json, profile.as_ref(), &paths, os)?)
+    Ok((service.version_json, profile, paths))
 }
 
 pub fn wire_callbacks(ui: &AppWindow, state: Rc<RefCell<AppState>>) {
@@ -374,7 +399,12 @@ pub fn process_channels(ui: &AppWindow, state: &mut AppState) {
         state.launching = false;
         match command {
             Ok(args) => state.run_game(&args),
-            Err(err) => state.status = err,
+            Err(LaunchError::Player(PlayerError::Api(err))) => state.show_api_error(&err),
+            Err(LaunchError::Player(PlayerError::InvalidName(name))) => {
+                let text = util::t(&state.translator, "invalid_player_name");
+                state.status = text.replace("{name}", &name);
+            }
+            Err(LaunchError::Game(err)) => state.status = err,
         }
     }
 

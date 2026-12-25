@@ -290,7 +290,7 @@ impl AppState {
         }
     }
 
-    fn show_api_error(&mut self, err: &ApiError) {
+    pub(crate) fn show_api_error(&mut self, err: &ApiError) {
         if matches!(err, ApiError::SignedOut) {
             self.forget_builds();
         }

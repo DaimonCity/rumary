@@ -10,8 +10,12 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use uuid::Uuid;
 
 pub const LOGIN: &str = "player";
+/// Отличается от логина: в игру должен попасть именно ник.
+pub const NICKNAME: &str = "Steve_1";
+pub const ACCOUNT_ID: Uuid = Uuid::from_u128(0x0123_4567_89ab_4cde_8f01_2345_6789_abcd);
 pub const TOTP_LOGIN: &str = "player2fa";
 pub const PASSWORD: &str = "test-password";
 pub const TOTP_CODE: &str = "123456";
@@ -37,6 +41,7 @@ pub async fn start() -> (String, Shared) {
         .route("/api/v1/auth/login/totp", post(login_totp))
         .route("/api/v1/auth/refresh", post(refresh))
         .route("/api/v1/auth/logout", post(logout))
+        .route("/api/v1/users/me", get(profile))
         .route("/api/v1/instances", get(instances))
         .route("/files/{*path}", get(download))
         .with_state(state.clone());
@@ -112,6 +117,16 @@ async fn logout(State(state): State<Shared>, headers: HeaderMap) -> Response {
     }
     state.session += 1;
     StatusCode::OK.into_response()
+}
+
+async fn profile(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    if is_authorized(&state.lock().unwrap(), &headers) {
+        let (id, login, nickname) = (ACCOUNT_ID, LOGIN, NICKNAME);
+        Json(json!({ "id": id, "login": login, "nickname": nickname, "has_totp": false }))
+            .into_response()
+    } else {
+        error(StatusCode::UNAUTHORIZED, "invalid access token")
+    }
 }
 
 async fn instances(State(state): State<Shared>, headers: HeaderMap) -> Response {
