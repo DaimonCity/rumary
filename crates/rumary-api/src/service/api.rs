@@ -488,7 +488,8 @@ async fn delete_me(
 
     let is_valid = user.password_hash.verify(&payload.password)?;
     if !is_valid {
-        return Err(AppError::Unauthorized("invalid password".to_string()));
+        // не 401: сессия действительна, клиент не должен обновлять её и повторять запрос
+        return Err(AppError::Forbidden("invalid password".to_string()));
     }
 
     state.user_profile.delete(user_id).await?;
@@ -1620,6 +1621,43 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn login_does_not_reveal_whether_user_exists() {
+        let (state, _) = test_state().await;
+        let (_, login) = new_user(&state, "user").await;
+        let attempt = async |login: &str| {
+            let payload = LoginRequest { login: login.to_string(), password: "wrong".to_string() };
+            let started = std::time::Instant::now();
+            let error = state.auth.login(payload, &state.totp).await.err().expect("must fail");
+            assert!(matches!(error, AppError::Unauthorized(_)));
+            (error.to_string(), started.elapsed())
+        };
+
+        // первый вызов создаёт запасной хеш
+        attempt("unknown_user").await;
+        let (unknown, unknown_time) = attempt("unknown_user").await;
+        let (existing, existing_time) = attempt(&login).await;
+        assert_eq!(unknown, existing);
+        // без проверки bcrypt ответ был бы быстрее на порядки
+        assert!(unknown_time * 4 > existing_time, "{unknown_time:?} vs {existing_time:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn wrong_totp_code_in_setup_is_forbidden() {
+        let (state, _) = test_state().await;
+        let (user, _) = new_user(&state, "user").await;
+        let totp = state.totp.enable_for_user(user.id).await.unwrap();
+        let wrong = if totp.check_current("000000").is_some() { "000001" } else { "000000" };
+        let code: TotpCode = wrong.to_string().try_into().unwrap();
+
+        assert!(matches!(
+            state.totp.confirm_for_user(user.id, code).await,
+            Err(AppError::Forbidden(_))
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
     async fn deleting_own_account_requires_password() {
         let (state, _) = test_state().await;
 
@@ -1635,7 +1673,7 @@ mod tests {
                 delete_user(State(state.clone()), user.clone(), Path(*user.id)).await,
                 Err(AppError::Forbidden(_))
             ));
-            assert!(matches!(delete_self("wrong").await, Err(AppError::Unauthorized(_))));
+            assert!(matches!(delete_self("wrong").await, Err(AppError::Forbidden(_))));
             assert!(state.user_profile.get(user.id).await.is_ok());
 
             assert!(delete_self(PASSWORD).await.is_ok());

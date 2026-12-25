@@ -255,8 +255,13 @@ function Dashboard({profile, permissions}: { profile: Profile; permissions: Read
     const [instances, setInstances] = useState<Instance[]>([]);
     const [configs, setConfigs] = useState<Configuration[]>([]);
     const [health, setHealth] = useState<'ok' | 'error' | 'loading'>('loading');
+    const [latency, setLatency] = useState<number | null>(null);
     useEffect(() => {
-        api<{ status: string }>('/health').then(() => setHealth('ok')).catch(() => setHealth('error'));
+        const started = performance.now();
+        api<{ status: string }>('/health').then(() => {
+            setLatency(Math.round(performance.now() - started));
+            setHealth('ok');
+        }).catch(() => setHealth('error'));
         if (!showInstances && !showConfigurations) return;
         api<Instance[]>('/api/v1/instances').then(xs => {
             setInstances(xs);
@@ -301,8 +306,7 @@ function Dashboard({profile, permissions}: { profile: Profile; permissions: Read
                 <span
                     className={`pill ${health === 'ok' ? 'green' : health === 'error' ? 'red' : 'gray'}`}>{health === 'ok' ? t('ok') : health === 'error' ? t('error') : '…'}</span>
             </div>
-            <div className="meter"><span style={{width: '86%'}}/></div>
-            <small className="muted">API latency · 86 ms</small></Card></div>
+            <small className="muted">API latency · {latency === null ? '—' : `${latency} ms`}</small></Card></div>
     </>
 }
 

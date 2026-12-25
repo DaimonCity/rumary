@@ -19,9 +19,14 @@ use rumary_dto::dto::api::request::{
     ClaimsV2Request, LoginRequest, RegisterRequest, TotpLoginRequest,
 };
 use rumary_dto::dto::api::response::{ClaimsV2Response, SessionTokensResponse, TotpRequiredResponse, WsTicketResponse};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicU32, Ordering};
 use uuid::Uuid;
+
+/// Хеш для входа с неизвестным логином: та же стоимость bcrypt, что у настоящих.
+static DUMMY_PASSWORD_HASH: LazyLock<PasswordHash> = LazyLock::new(|| {
+    PasswordHash::try_from("Dummy-Passw0rd!".to_string()).expect("dummy password is valid")
+});
 
 const TOTP_TICKET_PURPOSE: &str = "totp";
 const TOTP_TICKET_TTL_SECONDS: i64 = 300;
@@ -195,19 +200,15 @@ impl AuthProvider for AuthService {
         let user = self
             .user_repo
             .find_user_by_login(payload.login.try_into()?)
-            .await?
-            .ok_or(AppError::NotFound(
-                "user was not found while logging".to_string(),
-            ))?;
+            .await?;
 
-        let is_valid = user.password_hash.verify(&payload.password);
-
-        if let Ok(is_valid) = is_valid
-            && is_valid
-        {
-        } else {
-            return Err(AppError::Unauthorized("invalid credentials".to_string()));
-        }
+        // Ответ и время проверки одинаковы для неизвестного логина и неверного
+        // пароля, чтобы по ним нельзя было узнать, какие логины существуют.
+        let password_hash = user.as_ref().map_or(&*DUMMY_PASSWORD_HASH, |u| &u.password_hash);
+        let is_valid = password_hash.verify(&payload.password).unwrap_or(false);
+        let user = user
+            .filter(|_| is_valid)
+            .ok_or(AppError::Unauthorized("invalid credentials".to_string()))?;
 
         self.moderation.check_api_access(user.id).await?;
 
