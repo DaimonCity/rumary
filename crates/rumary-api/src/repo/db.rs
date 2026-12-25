@@ -161,6 +161,11 @@ impl PostgresRepo {
         Ok(Self { pool })
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
     pub fn get_pool(&self) -> Pool<Postgres> {
         self.pool.clone()
     }

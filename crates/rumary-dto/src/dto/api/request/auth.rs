@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,6 +34,10 @@ pub struct ClaimsRequest {
 pub struct ClaimsV2Request {
     pub sub: String,
     pub ver: i32,
+    /// Есть только у одноразовых билетов (ws, totp). Они подписаны тем же
+    /// ключом, поэтому access-токеном считается лишь токен без `purpose`.
+    #[serde(default)]
+    pub purpose: Option<String>,
     pub exp: usize,
     pub iat: usize,
 }
@@ -47,7 +50,8 @@ pub struct LoginRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct TotpLoginRequest {
-    pub user_id: Uuid,
+    /// Билет из ответа `/auth/login`: доказывает, что пароль уже проверен.
+    pub totp_ticket: String,
     pub totp_code: String,
 }
 

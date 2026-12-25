@@ -96,7 +96,7 @@ function Auth({onLogin}: { onLogin: () => void }) {
         try {
             if (totp) {
                 const d = await api<{ access_token: string }>('/api/v1/auth/login/totp', json({
-                    user_id: totp,
+                    totp_ticket: totp,
                     totp_code: code
                 }));
                 setAuthToken(d.access_token);
@@ -107,8 +107,8 @@ function Auth({onLogin}: { onLogin: () => void }) {
                 login: form.login,
                 password: form.password
             } : form));
-            if (d.user_id) {
-                setTotp(d.user_id);
+            if (d.totp_ticket) {
+                setTotp(d.totp_ticket);
                 return;
             }
             setAuthToken(d.access_token);

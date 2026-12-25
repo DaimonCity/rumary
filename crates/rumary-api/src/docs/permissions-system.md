@@ -116,7 +116,7 @@ owner), а не абстрактные `api.orders.*`.
 запретила бы пользователю всё на весь TTL.
 
 - `invalidate_user(user_id)` — точечно, через `invalidate_entries_if`
-  (раньше сбрасывался весь кэш, а аргумент отбрасывался).
+  (кэш обязан быть собран с `support_invalidation_closures()`).
 - `invalidate_all()` — после правки прав ГРУППЫ: заранее неизвестно, кто
   входит в неё через наследование.
 
@@ -138,7 +138,8 @@ owner), а не абстрактные `api.orders.*`.
 // RBAC на тип ресурса
 perms.require_action(actor, &types.configuration, ResourceAction::Delete, &ctx).await?;
 
-// RBAC + ACL на конкретную запись (учитывает is_public и bypass)
+// RBAC + ACL на конкретную запись (учитывает is_public и bypass).
+// is_public открывает только чтение; Update/Delete/Share требуют can_write
 perms.require_resource_access(actor, &resource, action, is_public, &ctx).await?;
 
 // RBAC + ранг: и то и другое обязательно
