@@ -4817,6 +4817,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -4969,6 +4970,7 @@ dependencies = [
  "reqwest",
  "rumary-dto",
  "rumary-perms",
+ "semver",
  "serde",
  "serde_json",
  "sha1 0.11.0",
@@ -4998,8 +5000,10 @@ dependencies = [
 name = "rumary-launcher"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "bytes",
+ "chrono",
  "confy",
  "hex",
  "pretty_env_logger",
@@ -5008,6 +5012,7 @@ dependencies = [
  "reqwest-retry",
  "rumary-dto",
  "rust-embed",
+ "semver",
  "serde",
  "serde_json",
  "sha1 0.11.0",
@@ -5023,15 +5028,14 @@ dependencies = [
 name = "rumary-launcher-builder"
 version = "0.1.0"
 dependencies = [
- "chrono",
+ "aws-lc-rs",
+ "hex",
  "reqwest",
+ "rumary-dto",
  "semver",
- "serde",
  "serde_json",
- "thiserror 2.0.19",
+ "sha2 0.11.0",
  "tokio",
- "url",
- "uuid",
 ]
 
 [[package]]

@@ -2,7 +2,9 @@ use crate::app::AppState;
 use crate::launch::{self, BOOTSTRAP_JAR, LaunchPaths};
 use crate::loader::{self, LoaderProfile};
 use crate::player::{Player, PlayerError};
+use crate::distribution;
 use crate::result::UtilResult;
+use crate::update::{self, UpdateEvent};
 use crate::util;
 use crate::validation::ValidationService;
 use reqwest_middleware::ClientWithMiddleware;
@@ -88,6 +90,42 @@ impl AppState {
         match command.spawn() {
             Ok(_) => self.status = util::t(&self.translator, "launched"),
             Err(error) => self.status = format!("Failed to launch game: {error}"),
+        }
+    }
+
+    fn apply_update_event(&mut self, event: UpdateEvent) {
+        match event {
+            UpdateEvent::Downloading { version, percent } => {
+                self.updating = true;
+                self.status = util::t(&self.translator, "updating_launcher")
+                    .replace("{version}", &version.to_string())
+                    .replace("{percent}", &percent.to_string());
+            }
+            // `updating` остаётся: до перезапуска новое начинать незачем.
+            UpdateEvent::Installed { version, exe } => self.restart = Some((exe, version)),
+            UpdateEvent::Failed(err) => {
+                self.updating = false;
+                self.status = format!("{}: {err}", util::t(&self.translator, "update_failed"));
+            }
+        }
+    }
+
+    /// Вход, синхронизация и запуск игры могли начаться до обновления.
+    fn restart_if_idle(&mut self) {
+        if self.signing_in || self.syncing || self.launching {
+            return;
+        }
+        let Some((exe, version)) = self.restart.take() else {
+            return;
+        };
+        match update::restart(&exe, &version) {
+            Ok(()) => {
+                let _ = slint::quit_event_loop();
+            }
+            Err(err) => {
+                self.updating = false;
+                self.status = format!("{}: {err}", util::t(&self.translator, "restart_failed"));
+            }
         }
     }
 
@@ -408,12 +446,17 @@ pub fn process_channels(ui: &AppWindow, state: &mut AppState) {
         }
     }
 
+    while let Ok(event) = state.channels.updates.1.try_recv() {
+        state.apply_update_event(event);
+    }
+    state.restart_if_idle();
+
     ui.set_status_text(state.status.clone().into());
     set_selection_labels(ui, state);
 }
 
 pub fn set_common_ui_values(ui: &AppWindow, state: &AppState) {
-    ui.set_window_title("Rumary Launcher".into());
+    ui.set_window_title(format!("Rumary Launcher {}", distribution::VERSION).into());
 
     ui.set_play_label(util::t(&state.translator, "play").into());
     ui.set_settings_label(util::t(&state.translator, "settings").into());
@@ -462,7 +505,7 @@ fn set_selection_labels(ui: &AppWindow, state: &AppState) {
     ui.set_selected_version_name(version.into());
     ui.set_signed_in(state.signed_in);
     ui.set_totp_visible(state.totp_ticket.is_some());
-    ui.set_busy(state.signing_in || state.syncing || state.launching);
+    ui.set_busy(state.signing_in || state.syncing || state.launching || state.updating);
 }
 
 fn previous_index(selected: Option<usize>, len: usize) -> Option<usize> {

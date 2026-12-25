@@ -3,6 +3,7 @@ pub mod auth;
 pub mod configurations;
 pub mod file;
 pub mod instances;
+pub mod launcher;
 pub mod settings;
 pub mod totp;
 pub mod userprofile;

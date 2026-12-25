@@ -1148,3 +1148,9 @@ tr.excluded code { text-decoration: line-through }
 .file-picker > div { display: grid; gap: 5px }
 .alert.info { background: #eef3f0; border-color: #d3ddd7 }
 :root[data-theme="dark"] .alert.info { background: #26352e; border-color: #486054 }
+
+.launcher-links { display: flex; flex-wrap: wrap; gap: 8px; }
+.launcher-links a { display: inline-flex; align-items: center; gap: 6px; width: auto; text-decoration: none; }
+.launcher-download { display: grid; gap: 10px; margin-top: 20px; }
+.panel > .launcher-links { padding: 18px; }
+td a { color: inherit; }
