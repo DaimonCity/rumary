@@ -5,6 +5,9 @@
 /// игры и свои обновления.
 pub const LAUNCHER_ID: &str = or(option_env!("RUMARY_LAUNCHER_ID"), "rumary");
 
+/// Название в заголовке окна.
+pub const LAUNCHER_NAME: &str = or(option_env!("RUMARY_LAUNCHER_NAME"), "Rumary Launcher");
+
 /// Адрес API по умолчанию, игрок может поменять его в настройках.
 pub const API_URL: &str = or(option_env!("RUMARY_API_URL"), LOCAL_API_URL);
 pub const LOCAL_API_URL: &str = "http://127.0.0.1:3000";

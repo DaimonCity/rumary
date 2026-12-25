@@ -15,6 +15,7 @@
 | `RUMARY_UPDATE_URL` | адрес API, с которого брать обновления | `RUMARY_API_URL` |
 | `RUMARY_UPDATE_KEY` | открытый ключ, которым проверяется подпись | нет, обновления выключены |
 | `RUMARY_LAUNCHER_ID` | идентификатор: `a-z`, `0-9`, `-` | `rumary` |
+| `RUMARY_LAUNCHER_NAME` | название в заголовке окна, можно менять в любом выпуске | `Rumary Launcher` |
 | `RUMARY_LAUNCHER_VERSION` | версия `X.Y.Z` | версия из `Cargo.toml` |
 
 Если вы ставите проект себе, обновления из исходного репозитория к вашим игрокам не попадут, а ваши не
@@ -48,7 +49,7 @@
 
 4. Для выпуска через GitHub Actions откройте Settings → Secrets and variables → Actions своего репозитория.
    - **Variables:** `RUMARY_API_URL`, `RUMARY_UPDATE_KEY`, `RUMARY_LAUNCHER_ID` и, если нужно,
-     `RUMARY_UPDATE_URL`.
+     `RUMARY_LAUNCHER_NAME` и `RUMARY_UPDATE_URL`.
    - **Secrets:** `RUMARY_UPDATE_PRIVATE_KEY` (содержимое `update-key.txt`), `RUMARY_PUBLISH_LOGIN`,
      `RUMARY_PUBLISH_PASSWORD`.
 

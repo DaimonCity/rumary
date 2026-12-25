@@ -456,7 +456,8 @@ pub fn process_channels(ui: &AppWindow, state: &mut AppState) {
 }
 
 pub fn set_common_ui_values(ui: &AppWindow, state: &AppState) {
-    ui.set_window_title(format!("Rumary Launcher {}", distribution::VERSION).into());
+    let title = format!("{} {}", distribution::LAUNCHER_NAME, distribution::VERSION);
+    ui.set_window_title(title.into());
 
     ui.set_play_label(util::t(&state.translator, "play").into());
     ui.set_settings_label(util::t(&state.translator, "settings").into());
