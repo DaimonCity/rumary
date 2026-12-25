@@ -2,12 +2,14 @@ use async_trait::async_trait;
 use rumary_dto::domain::api::{
     Configuration, Instance, NewConfiguration, NewInstance, UpdateConfiguration, UpdateInstance,
 };
+use rumary_dto::domain::api::{BuildFile, NewStoredFile, SetBuildFile, StoredFile};
 use rumary_dto::domain::api::{
     BanId, NewTotpUser, NewUser, NewUserBan, RefreshSessionUpdate, TotpUser, User, UserBan,
     UserSession,
 };
 use rumary_dto::domain::api::value_object::auth::tokens::TokenId;
 use rumary_dto::domain::api::value_object::configuration::ConfigurationId;
+use rumary_dto::domain::api::value_object::file::{BuildPath, FileHash};
 use rumary_dto::domain::api::value_object::instance::InstanceId;
 use rumary_dto::domain::api::value_object::user::{Login, UserId};
 use std::path::{Path, PathBuf};
@@ -123,7 +125,48 @@ pub trait SettingsRepository: Send + Sync {
 #[async_trait]
 pub trait DiscordUserRepository: Send + Sync {}
 
-// #[async_trait]
-// pub trait StorageRepository: Send + Sync {
-//     async fn get_file_stream()
-// }
+/// Описания файлов хранилища и их места в сборках. Содержимое — в `FileService`.
+#[async_trait]
+pub trait StorageRepository: Send + Sync {
+    type Error;
+    /// `false`, если файл с таким содержимым уже был.
+    async fn save_file(&self, file: NewStoredFile, author: UserId) -> Result<bool, Self::Error>;
+    async fn get_file(&self, sha256: &FileHash) -> Result<StoredFile, Self::Error>;
+    async fn list_files(&self) -> Result<Vec<StoredFile>, Self::Error>;
+    /// `Conflict`, если файл используется хотя бы в одной сборке.
+    async fn delete_file(&self, sha256: &FileHash) -> Result<(), Self::Error>;
+
+    async fn list_instance_files(&self, id: InstanceId) -> Result<Vec<BuildFile>, Self::Error>;
+    async fn set_instance_files(
+        &self,
+        id: InstanceId,
+        files: Vec<SetBuildFile>,
+    ) -> Result<(), Self::Error>;
+    async fn remove_instance_file(
+        &self,
+        id: InstanceId,
+        path: &BuildPath,
+    ) -> Result<(), Self::Error>;
+
+    async fn list_configuration_overrides(
+        &self,
+        id: ConfigurationId,
+    ) -> Result<Vec<BuildFile>, Self::Error>;
+    async fn set_configuration_files(
+        &self,
+        id: ConfigurationId,
+        files: Vec<SetBuildFile>,
+    ) -> Result<(), Self::Error>;
+    async fn remove_configuration_file(
+        &self,
+        id: ConfigurationId,
+        path: &BuildPath,
+    ) -> Result<(), Self::Error>;
+    /// Итоговый состав: общие файлы сборки с отличиями конфигурации.
+    /// С `path` — только файл по этому пути.
+    async fn resolve_configuration_files(
+        &self,
+        id: ConfigurationId,
+        path: Option<&BuildPath>,
+    ) -> Result<Vec<BuildFile>, Self::Error>;
+}

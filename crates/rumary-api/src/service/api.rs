@@ -13,10 +13,11 @@ use axum::{
 };
 use axum_extra::extract::CookieJar;
 use axum_extra::extract::cookie::{Cookie, SameSite};
-use rumary_dto::domain::api::LoginOutcome;
+use rumary_dto::domain::api::{Configuration, LoginOutcome, SetBuildFile};
 use rumary_dto::domain::api::group::ListGroupsQuery;
 use rumary_dto::domain::api::share_target::ShareTarget;
 use rumary_dto::domain::api::value_object::configuration::ConfigurationId;
+use rumary_dto::domain::api::value_object::file::{BuildPath, FileHash};
 use rumary_dto::domain::api::value_object::instance::InstanceId;
 use rumary_dto::domain::api::value_object::totp::TotpCode;
 use rumary_dto::domain::api::value_object::user::UserId as ApiUserId;
@@ -30,23 +31,27 @@ use rumary_dto::dto::api::request::NewGroupRequest;
 use rumary_dto::dto::api::request::share_target::ShareTargetRequest;
 use rumary_dto::dto::api::request::totp::TotpCodeRequest;
 use rumary_dto::dto::api::request::{
-    AddGroupMemberRequest, AddGroupParentRequest, CreateUserBanRequest, DeleteMeRequest,
+    AddGroupMemberRequest, AddGroupParentRequest, BuildPathQuery, CreateUserBanRequest, DeleteMeRequest,
     InstancePathRequest, LoginRequest, NewConfigurationRequest, NewInstanceRequest,
-    RegisterRequest, RevokeUserBanRequest, TotpLoginRequest, UpdateConfigurationRequest,
+    RegisterRequest, RevokeUserBanRequest, SetBuildFilesRequest, TotpLoginRequest,
+    UpdateConfigurationRequest,
     UpdateGroupPermissionsRequest, UpdateGroupWeightRequest, UpdateInstanceRequest,
+    UploadFileQuery,
 };
 use rumary_dto::dto::api::response::group::{
     GetGroupResponse, GroupPermissionResponse, GroupSummaryResponse,
 };
 use rumary_dto::dto::api::response::{CapabilitiesResponse, ProfileResponse, TotpSetupResponse};
 use rumary_dto::dto::api::response::{
-    GetConfigurationResponse, GetInstanceResponse, SessionTokensResponse, TokenResponse,
+    BuildFileResponse, ConfigurationFilesResponse, GetConfigurationResponse, GetInstanceResponse,
+    ImportFilesResponse, SessionTokensResponse, StoredFileResponse, TokenResponse,
     UserBanResponse,
 };
 use rumary_perms::{PermissionError, require_outranks};
 use serde_json::json;
-use std::path::PathBuf;
+use futures_util::TryStreamExt;
 use std::sync::Arc;
+use tokio_util::io::StreamReader;
 use uuid::Uuid;
 
 const REFRESH_TOKEN_COOKIE: &str = "refresh_token";
@@ -63,6 +68,9 @@ const UI_PERMISSION_KEYS: &[&str] = &[
     "configuration.update",
     "configuration.delete",
     "configuration.download",
+    "file.list",
+    "file.create",
+    "file.delete",
     "user.ban",
     "user.ban.permanent",
     "user.unban",
@@ -106,8 +114,23 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(set_instance_path).delete(remove_instance_path),
         )
         .route(
-            "/api/v1/download/{config_id}/{filepath}",
+            "/api/v1/download/{config_id}/{*filepath}",
             get(download_file_handler),
+        )
+        .route("/api/v1/files", get(list_files).post(upload_file))
+        .route("/api/v1/files/import", post(import_files))
+        .route("/api/v1/files/{sha256}", delete(delete_file))
+        .route(
+            "/api/v1/instance/{instance_id}/files",
+            get(list_instance_files)
+                .put(set_instance_files)
+                .delete(remove_instance_file),
+        )
+        .route(
+            "/api/v1/configuration/{config_id}/files",
+            get(list_configuration_files)
+                .put(set_configuration_files)
+                .delete(remove_configuration_file),
         )
         .route("/api/v1/instance", post(create_instance))
         .route(
@@ -709,6 +732,14 @@ async fn delete_instance(
 // CONFIGURATION
 ///////////////////
 
+async fn configuration_response(
+    state: &AppState,
+    config: Configuration,
+) -> AppResult<GetConfigurationResponse> {
+    let files = state.file.resolve(config.id).await?;
+    Ok(GetConfigurationResponse::new(config, files))
+}
+
 /// Ключ Права: configuration.create
 async fn create_configuration(
     State(state): State<Arc<AppState>>,
@@ -766,7 +797,7 @@ async fn get_configuration(
         )
         .await?;
 
-    Ok(Json(config.into()))
+    Ok(Json(configuration_response(&state, config).await?))
 }
 
 /// Ключ Права: instance.configurations.list
@@ -805,7 +836,7 @@ async fn list_configuration(
             )
             .await
         {
-            visible.push(config.into());
+            visible.push(configuration_response(&state, config).await?);
         }
     }
 
@@ -837,7 +868,7 @@ async fn update_configuration(
         .await?;
 
     let updated = state.config.update(config_id, payload.try_into()?).await?;
-    Ok(Json(updated.into()))
+    Ok(Json(configuration_response(&state, updated).await?))
 }
 
 /// Ключ Права: configuration.delete
@@ -871,7 +902,7 @@ async fn delete_configuration(
 
 /// Ключ Права: configuration.download
 async fn download_file_handler(
-    Path((config_id, filepath)): Path<(Uuid, PathBuf)>,
+    Path((config_id, filepath)): Path<(Uuid, String)>,
     headers: http::HeaderMap,
     State(state): State<Arc<AppState>>,
     auth_user: AuthenticatedUser,
@@ -893,7 +924,203 @@ async fn download_file_handler(
         )
         .await?;
 
-    state.file.stream_file(config_id, &filepath, &headers).await
+    state.file.stream_file(config_id, filepath, &headers).await
+}
+
+///////////////////
+// FILES
+///////////////////
+
+async fn require_file_action(
+    state: &AppState,
+    user: &AuthenticatedUser,
+    action: ResourceAction,
+) -> AppResult<()> {
+    state
+        .perms
+        .require_action(
+            user.id.into(),
+            &ResourceType::try_from("file")?,
+            action,
+            &ContextSet::empty(),
+        )
+        .await
+}
+
+/// Ключ Права: file.list
+async fn list_files(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthenticatedUser,
+) -> AppResult<Json<Vec<StoredFileResponse>>> {
+    require_file_action(&state, &auth_user, ResourceAction::List).await?;
+    let files = state.file.list().await?;
+    Ok(Json(files.into_iter().map(Into::into).collect()))
+}
+
+/// Тело запроса — содержимое файла. 201, если файл новый, 200, если такое
+/// содержимое уже хранится.
+///
+/// Ключ Права: file.create
+async fn upload_file(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthenticatedUser,
+    Query(query): Query<UploadFileQuery>,
+    body: Body,
+) -> AppResult<(http::StatusCode, Json<StoredFileResponse>)> {
+    require_file_action(&state, &auth_user, ResourceAction::Create).await?;
+    let content = StreamReader::new(body.into_data_stream().map_err(std::io::Error::other));
+    let (file, is_new) = state
+        .file
+        .store(query.name.try_into()?, content, auth_user.id)
+        .await?;
+    let status = if is_new { http::StatusCode::CREATED } else { http::StatusCode::OK };
+    Ok((status, Json(file.into())))
+}
+
+/// Ключ Права: file.create
+async fn import_files(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthenticatedUser,
+) -> AppResult<Json<ImportFilesResponse>> {
+    require_file_action(&state, &auth_user, ResourceAction::Create).await?;
+    Ok(Json(state.file.import(auth_user.id).await?))
+}
+
+/// Ключ Права: file.delete
+async fn delete_file(
+    Path(sha256): Path<String>,
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthenticatedUser,
+) -> AppResult<http::StatusCode> {
+    require_file_action(&state, &auth_user, ResourceAction::Delete).await?;
+    state.file.delete(&FileHash::try_from(sha256)?).await?;
+    Ok(http::StatusCode::NO_CONTENT)
+}
+
+/// Состав видит и меняет только тот, кто может менять саму сборку.
+async fn require_instance_update(
+    state: &AppState,
+    user: &AuthenticatedUser,
+    id: Uuid,
+) -> AppResult<InstanceId> {
+    let instance = state.instance.get(id.into()).await?;
+    state
+        .perms
+        .require_resource_access(
+            user.id.into(),
+            &instance.resource_ref()?,
+            ResourceAction::Update,
+            instance.is_public,
+            &ContextSet::empty(),
+        )
+        .await?;
+    Ok(instance.id)
+}
+
+async fn require_configuration_update(
+    state: &AppState,
+    user: &AuthenticatedUser,
+    id: Uuid,
+) -> AppResult<Configuration> {
+    let config = state.config.get(id.into()).await?;
+    state
+        .perms
+        .require_resource_access(
+            user.id.into(),
+            &config.resource_ref()?,
+            ResourceAction::Update,
+            config.is_public,
+            &ContextSet::empty(),
+        )
+        .await?;
+    Ok(config)
+}
+
+fn into_set_files(request: SetBuildFilesRequest) -> AppResult<Vec<SetBuildFile>> {
+    request
+        .files
+        .into_iter()
+        .map(|file| Ok(file.try_into()?))
+        .collect()
+}
+
+/// Ключ Права: instance.update
+async fn list_instance_files(
+    Path(instance_id): Path<Uuid>,
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthenticatedUser,
+) -> AppResult<Json<Vec<BuildFileResponse>>> {
+    let id = require_instance_update(&state, &auth_user, instance_id).await?;
+    let files = state.file.instance_files(id).await?;
+    Ok(Json(files.into_iter().map(Into::into).collect()))
+}
+
+/// Ключ Права: instance.update
+async fn set_instance_files(
+    Path(instance_id): Path<Uuid>,
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthenticatedUser,
+    Json(payload): Json<SetBuildFilesRequest>,
+) -> AppResult<http::StatusCode> {
+    let id = require_instance_update(&state, &auth_user, instance_id).await?;
+    state.file.set_instance_files(id, into_set_files(payload)?).await?;
+    Ok(http::StatusCode::NO_CONTENT)
+}
+
+/// Ключ Права: instance.update
+async fn remove_instance_file(
+    Path(instance_id): Path<Uuid>,
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthenticatedUser,
+    Query(query): Query<BuildPathQuery>,
+) -> AppResult<http::StatusCode> {
+    let id = require_instance_update(&state, &auth_user, instance_id).await?;
+    state.file.remove_instance_file(id, &BuildPath::try_from(query.path)?).await?;
+    Ok(http::StatusCode::NO_CONTENT)
+}
+
+/// Ключ Права: configuration.update
+async fn list_configuration_files(
+    Path(config_id): Path<Uuid>,
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthenticatedUser,
+) -> AppResult<Json<ConfigurationFilesResponse>> {
+    let config = require_configuration_update(&state, &auth_user, config_id).await?;
+    let shared = state.file.instance_files(config.instance_id).await?;
+    let overrides = state.file.configuration_overrides(config.id).await?;
+    Ok(Json(ConfigurationFilesResponse {
+        shared: shared.into_iter().map(Into::into).collect(),
+        overrides: overrides.into_iter().map(Into::into).collect(),
+    }))
+}
+
+/// Ключ Права: configuration.update
+async fn set_configuration_files(
+    Path(config_id): Path<Uuid>,
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthenticatedUser,
+    Json(payload): Json<SetBuildFilesRequest>,
+) -> AppResult<http::StatusCode> {
+    let config = require_configuration_update(&state, &auth_user, config_id).await?;
+    state.file.set_configuration_files(config.id, into_set_files(payload)?).await?;
+    Ok(http::StatusCode::NO_CONTENT)
+}
+
+/// Возвращает общий файл сборки по этому пути, если он есть.
+///
+/// Ключ Права: configuration.update
+async fn remove_configuration_file(
+    Path(config_id): Path<Uuid>,
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthenticatedUser,
+    Query(query): Query<BuildPathQuery>,
+) -> AppResult<http::StatusCode> {
+    let config = require_configuration_update(&state, &auth_user, config_id).await?;
+    state
+        .file
+        .remove_configuration_file(config.id, &BuildPath::try_from(query.path)?)
+        .await?;
+    Ok(http::StatusCode::NO_CONTENT)
 }
 
 ///////////////////
@@ -1746,5 +1973,269 @@ mod tests {
             share(AccessMode::ReadWrite).await;
             assert!(can(&reader, &resource, update, false).await);
         }
+    }
+
+    // ---- Хранилище файлов: настоящий HTTP-сервер поверх тестовой БД ----
+
+    /// Своя папка вместо общей строки `settings`: тесты идут параллельно.
+    struct FixedDir(std::path::PathBuf);
+
+    #[async_trait::async_trait]
+    impl crate::repo::repository::SettingsRepository for FixedDir {
+        type Error = AppError;
+        async fn save_instance_dir_path(&self, _: &std::path::Path) -> AppResult<()> {
+            unreachable!()
+        }
+        async fn get_instances_dir_path(&self) -> AppResult<std::path::PathBuf> {
+            Ok(self.0.clone())
+        }
+        async fn delete_instances_dir_path(&self) -> AppResult<std::path::PathBuf> {
+            unreachable!()
+        }
+    }
+
+    impl Drop for FixedDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Server {
+        state: Arc<AppState>,
+        root: std::path::PathBuf,
+        url: String,
+        http: reqwest::Client,
+    }
+
+    impl Server {
+        async fn start() -> Self {
+            let (state, pool) = test_state().await;
+            let root = std::env::temp_dir().join(format!("rumary-files-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let mut state = (*state).clone();
+            state.file = Arc::new(crate::service::file::FileService::new(
+                Arc::new(crate::repo::db::PostgresRepo::from_pool(pool)),
+                Arc::new(FixedDir(root.clone())),
+            ));
+            let state = Arc::new(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let router = build_router(state.clone());
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            Self { state, root, url, http: reqwest::Client::new() }
+        }
+
+        async fn token(&self, group: &str) -> String {
+            let (_, login) = new_user(&self.state, group).await;
+            let payload = LoginRequest { login, password: PASSWORD.to_string() };
+            match self.state.auth.login(payload, &self.state.totp).await.unwrap() {
+                LoginOutcome::Tokens(tokens) => tokens.access_token,
+                LoginOutcome::TotpRequired(_) => unreachable!(),
+            }
+        }
+
+        fn request(&self, method: &str, path: &str, token: &str) -> reqwest::RequestBuilder {
+            let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+            self.http.request(method, format!("{}{path}", self.url)).bearer_auth(token)
+        }
+
+        async fn status(&self, method: &str, path: &str, token: &str, body: serde_json::Value) -> u16 {
+            let request = self.request(method, path, token);
+            let request = if body.is_null() { request } else { request.json(&body) };
+            request.send().await.unwrap().status().as_u16()
+        }
+
+        async fn json(&self, path: &str, token: &str) -> serde_json::Value {
+            let response = self.request("GET", path, token).send().await.unwrap();
+            assert_eq!(response.status(), 200, "{path}");
+            response.json().await.unwrap()
+        }
+
+        async fn upload(&self, name: &str, content: &str, token: &str) -> (u16, serde_json::Value) {
+            let response = self
+                .request("POST", &format!("/api/v1/files?name={name}"), token)
+                .body(content.to_string())
+                .send()
+                .await
+                .unwrap();
+            (response.status().as_u16(), response.json().await.unwrap())
+        }
+
+        fn object_count(&self) -> usize {
+            let Ok(dirs) = std::fs::read_dir(self.root.join("objects")) else { return 0 };
+            dirs.map(|dir| std::fs::read_dir(dir.unwrap().path()).unwrap().count()).sum()
+        }
+
+        /// Сборка с двумя публичными конфигурациями: `(instance, [low, high])`.
+        async fn build(&self, token: &str) -> (String, Vec<String>) {
+            let dir = Uuid::new_v4().to_string();
+            let body = json!({
+                "icon": "https://example.com/i.png", "dir_name": dir, "display_name": "SMP",
+                "version": "1.21.1", "description": "test", "loader": "fabric",
+                "loader_version": "0.16.0", "is_public": true, "share_with": []
+            });
+            assert_eq!(self.status("POST", "/api/v1/instance", token, body).await, 201);
+            let instances = self.json("/api/v1/instances", token).await;
+            let find = |items: &serde_json::Value, dir: &str| {
+                let item = items.as_array().unwrap().iter().find(|i| i["dir_name"] == dir);
+                item.unwrap()["id"].as_str().unwrap().to_string()
+            };
+            let instance = find(&instances, &dir);
+            for name in ["low", "high"] {
+                let body = json!({
+                    "icon": "https://example.com/i.png", "dir_name": name, "display_name": name,
+                    "instance_id": instance, "is_public": true, "share_with": []
+                });
+                assert_eq!(self.status("POST", "/api/v1/configuration", token, body).await, 201);
+            }
+            let path = format!("/api/v1/instance/{instance}/configurations");
+            let configs = self.json(&path, token).await;
+            let ids = ["low", "high"].map(|name| find(&configs, name)).to_vec();
+            (instance, ids)
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn builds_share_stored_files() {
+        let server = Server::start().await;
+        let admin = server.token("admin").await;
+        let player = server.token("user").await;
+        let salt = Uuid::new_v4();
+        let content = |name: &str| format!("{name}-{salt}");
+
+        // одинаковое содержимое хранится один раз
+        let (status, sodium) = server.upload("sodium.jar", &content("sodium"), &admin).await;
+        assert_eq!(status, 201);
+        let (status, copy) = server.upload("other-name.jar", &content("sodium"), &admin).await;
+        assert_eq!((status, &copy["sha256"]), (200, &sodium["sha256"]));
+        assert_eq!(server.object_count(), 1);
+        let (_, sodium2) = server.upload("sodium-2.jar", &content("sodium2"), &admin).await;
+        let (_, shader) = server.upload("shader.zip", &content("shader"), &admin).await;
+        let (_, options) = server.upload("options.txt", &content("options"), &admin).await;
+        assert_eq!(server.upload("../evil.jar", "x", &admin).await.0, 400);
+        assert_eq!(std::fs::read_dir(server.root.join("tmp")).unwrap().count(), 0);
+
+        let (instance, configs) = server.build(&admin).await;
+        let (low, high) = (&configs[0], &configs[1]);
+        let shared_path = format!("/api/v1/instance/{instance}/files");
+        let low_path = format!("/api/v1/configuration/{low}/files");
+        let high_path = format!("/api/v1/configuration/{high}/files");
+        let entry = |path: &str, file: &serde_json::Value, required: bool| {
+            json!({"path": path, "sha256": file["sha256"], "required": required})
+        };
+
+        let shared = json!({"files": [
+            entry("mods/sodium.jar", &sodium, true),
+            entry("shaderpacks/мой шейдер [1].zip", &shader, false),
+        ]});
+        assert_eq!(server.status("PUT", &shared_path, &admin, shared).await, 204);
+        // low исключает шейдер, high заменяет мод и добавляет файл; регистр пути не важен
+        let overrides = json!({"files": [{"path": "SHADERPACKS/Мой шейдер [1].zip", "sha256": null}]});
+        assert_eq!(server.status("PUT", &low_path, &admin, overrides).await, 204);
+        let overrides = json!({"files": [
+            entry("mods/Sodium.jar", &sodium2, true),
+            entry("options.txt", &options, true),
+        ]});
+        assert_eq!(server.status("PUT", &high_path, &admin, overrides).await, 204);
+
+        // игрок получает готовый список и скачивает по ссылкам из него
+        let paths = |config: &serde_json::Value| {
+            let mut paths: Vec<_> = config["files"].as_object().unwrap().keys().cloned().collect();
+            paths.sort();
+            paths
+        };
+        let low_config = server.json(&format!("/api/v1/configuration/{low}"), &player).await;
+        assert_eq!(paths(&low_config), ["mods/sodium.jar"]);
+        let high_config = server.json(&format!("/api/v1/configuration/{high}"), &player).await;
+        assert_eq!(
+            paths(&high_config),
+            ["mods/Sodium.jar", "options.txt", "shaderpacks/мой шейдер [1].zip"]
+        );
+        assert_eq!(high_config["hard_dirs"], json!(["mods"]));
+        assert_eq!(high_config["soft_dirs"], json!(["shaderpacks"]));
+        assert_eq!(high_config["files"]["shaderpacks/мой шейдер [1].zip"]["type"], "optional");
+
+        for (path, expected) in [
+            ("mods/Sodium.jar", "sodium2"),
+            ("options.txt", "options"),
+            ("shaderpacks/мой шейдер [1].zip", "shader"),
+        ] {
+            let url = high_config["files"][path]["url"].as_str().unwrap();
+            let response = server.request("GET", url, &player).send().await.unwrap();
+            assert_eq!(response.status(), 200, "{url}");
+            let etag = response.headers()["etag"].clone();
+            assert_eq!(response.text().await.unwrap(), content(expected));
+            let cached = server.request("GET", url, &player).header("if-none-match", etag);
+            assert_eq!(cached.send().await.unwrap().status(), 304);
+        }
+
+        // чужого, исключённого и лежащего вне сборки не отдаём
+        for path in ["shaderpacks/%D0%BC%D0%BE%D0%B9%20%D1%88%D0%B5%D0%B9%D0%B4%D0%B5%D1%80%20%5B1%5D.zip", "options.txt", "..%2F..%2Fetc%2Fpasswd"] {
+            let url = format!("/api/v1/download/{low}/{path}");
+            assert_eq!(server.status("GET", &url, &player, json!(null)).await, 404, "{url}");
+        }
+
+        // используемый файл удалить нельзя, свободный можно
+        let file_path = |file: &serde_json::Value| format!("/api/v1/files/{}", file["sha256"].as_str().unwrap());
+        assert_eq!(server.status("DELETE", &file_path(&options), &admin, json!(null)).await, 409);
+        let remove = format!("{high_path}?path=options.txt");
+        assert_eq!(server.status("DELETE", &remove, &admin, json!(null)).await, 204);
+        let before = server.object_count();
+        assert_eq!(server.status("DELETE", &file_path(&options), &admin, json!(null)).await, 204);
+        assert_eq!(server.object_count(), before - 1);
+
+        // общий файл исключить нельзя, неизвестный подключить нельзя
+        let excluded = json!({"files": [{"path": "a.jar", "sha256": null}]});
+        assert_eq!(server.status("PUT", &shared_path, &admin, excluded).await, 400);
+        let unknown = json!({"files": [{"path": "a.jar", "sha256": "0".repeat(64)}]});
+        assert_eq!(server.status("PUT", &shared_path, &admin, unknown).await, 404);
+
+        // игрок не управляет хранилищем и составом
+        assert_eq!(server.upload("a.jar", "x", &player).await.0, 403);
+        for (method, path) in [
+            ("GET", "/api/v1/files"),
+            ("POST", "/api/v1/files/import"),
+            ("DELETE", file_path(&sodium).as_str()),
+            ("GET", shared_path.as_str()),
+            ("GET", low_path.as_str()),
+        ] {
+            assert_eq!(server.status(method, path, &player, json!(null)).await, 403, "{method} {path}");
+        }
+        let change = json!({"files": [entry("mods/x.jar", &sodium, true)]});
+        assert_eq!(server.status("PUT", &shared_path, &player, change.clone()).await, 403);
+        assert_eq!(server.status("PUT", &low_path, &player, change).await, 403);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn import_moves_settled_files_into_storage() {
+        let server = Server::start().await;
+        let admin = server.token("admin").await;
+        let salt = Uuid::new_v4().to_string();
+        let import = server.root.join("import");
+        std::fs::create_dir_all(import.join("mods")).unwrap();
+        std::fs::write(import.join("mods/a.jar"), &salt).unwrap();
+        std::fs::write(import.join("b.jar"), &salt).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", import.join("link")).unwrap();
+
+        let run = async || -> serde_json::Value {
+            let response = server.request("POST", "/api/v1/files/import", &admin).send().await;
+            response.unwrap().json().await.unwrap()
+        };
+
+        // только что записанные файлы могут ещё копироваться
+        let report = run().await;
+        assert_eq!(report["skipped"], json!(["b.jar", "mods/a.jar"]));
+        assert_eq!(server.object_count(), 0);
+
+        tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+        let report = run().await;
+        assert_eq!(report["added"], json!(["b.jar"]));
+        assert_eq!(report["duplicates"], json!(["mods/a.jar"]));
+        assert_eq!(report["failed"], json!([]));
+        assert_eq!(server.object_count(), 1);
+        assert!(!import.join("b.jar").exists() && !import.join("mods/a.jar").exists());
     }
 }

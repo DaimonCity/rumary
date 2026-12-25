@@ -1136,3 +1136,15 @@ input:focus, select:focus, textarea:focus {
 :root[data-theme="dark"] code { background: #26352e; color: #c6d8cd; }
 :root[data-theme="dark"] .resource-icon { background: #284236; color: #b6e5c8; }
 :root[data-theme="dark"] .auth-card { background: var(--panel); color: var(--ink); }
+
+.file-upload { display: inline-flex; align-items: center; gap: 6px; cursor: pointer }
+.file-upload input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none }
+.file-upload:focus-within { outline: 2px solid var(--ink); outline-offset: 2px }
+.file-upload.disabled { opacity: .55; cursor: default }
+.panel-head .search { width: 220px; padding: 7px 8px }
+.card-note { margin: 0; padding: 14px 18px }
+tr.excluded code { text-decoration: line-through }
+.file-picker { max-height: 45vh; overflow: auto; display: grid; gap: 10px; align-content: start }
+.file-picker > div { display: grid; gap: 5px }
+.alert.info { background: #eef3f0; border-color: #d3ddd7 }
+:root[data-theme="dark"] .alert.info { background: #26352e; border-color: #486054 }

@@ -10,8 +10,8 @@ import {
     Copy,
     Download,
     FileCog,
-    FolderOpen,
     Gauge,
+    HardDrive,
     LogOut,
     Menu,
     Moon,
@@ -41,6 +41,8 @@ import {
     setAuthToken,
     TotpSetup
 } from './api';
+import {BuildFiles, FilesPage} from './Files';
+import {Card, Empty, ErrorAlert, Modal, Title} from './ui';
 import {I18nContext, Locale, translate, useI18n} from './i18n';
 
 const INSTANCE_MANAGEMENT = ['instance.create', 'instance.update', 'instance.delete'] as const;
@@ -48,7 +50,8 @@ const CONFIGURATION_MANAGEMENT = ['configuration.create', 'configuration.update'
 const GROUP_MANAGEMENT = ['group.create', 'group.delete', 'group.weight.update', 'group.permissions.update', 'group.parents.update', 'group.members.create', 'group.members.delete'] as const;
 const MODERATION_MANAGEMENT = ['user.ban', 'user.ban.permanent', 'user.unban'] as const;
 const SETTINGS_MANAGEMENT = ['settings.instance_path.update', 'settings.instance_path.delete'] as const;
-const ADMINISTRATIVE_PERMISSIONS = [...INSTANCE_MANAGEMENT, ...CONFIGURATION_MANAGEMENT, ...GROUP_MANAGEMENT, ...MODERATION_MANAGEMENT, ...SETTINGS_MANAGEMENT] as const;
+const FILE_MANAGEMENT = ['file.create', 'file.delete'] as const;
+const ADMINISTRATIVE_PERMISSIONS = [...FILE_MANAGEMENT, ...INSTANCE_MANAGEMENT, ...CONFIGURATION_MANAGEMENT, ...GROUP_MANAGEMENT, ...MODERATION_MANAGEMENT, ...SETTINGS_MANAGEMENT] as const;
 
 const hasPermission = (permissions: ReadonlySet<string>, permission: string) =>
     permissions.has('*') || permissions.has(permission);
@@ -67,6 +70,12 @@ const navigation = [
     {label: 'overview', to: '/', icon: Gauge, visible: () => true},
     {label: 'instances', to: '/instances', icon: Boxes, visible: canUseInstancesSection},
     {label: 'configurations', to: '/configurations', icon: FileCog, visible: canUseConfigurationsSection},
+    {
+        label: 'storage',
+        to: '/files',
+        icon: HardDrive,
+        visible: (p: ReadonlySet<string>) => hasPermission(p, 'file.list')
+    },
     {
         label: 'groupsAndPermissions',
         to: '/groups',
@@ -93,15 +102,6 @@ const navigation = [
     },
     {label: 'account', to: '/account', icon: CircleUserRound, visible: () => true}
 ] as const;
-
-function ErrorAlert({message, onClose}: { message: string; onClose: () => void }) {
-    const {t} = useI18n();
-    return <div className="alert error dismissible" role="alert">
-        <span>{t(message)}</span>
-        <button className="icon-btn alert-close" type="button" onClick={onClose}
-                aria-label={t('dismissError')} title={t('dismissError')}><X size={15}/></button>
-    </div>
-}
 
 function Auth({onLogin}: { onLogin: () => void }) {
     const {t} = useI18n();
@@ -241,13 +241,6 @@ function Shell({children, onLogout, permissions}: {
     </div>
 }
 
-const Card = ({title, children, action}: { title: string; children: React.ReactNode; action?: React.ReactNode }) => {
-    const {t} = useI18n();
-    return <section className="panel">
-        <div className="panel-head"><h2>{t(title)}</h2>{action}</div>
-        {children}</section>;
-};
-
 function Dashboard({profile, permissions}: { profile: Profile; permissions: ReadonlySet<string> }) {
     const {t} = useI18n();
     const showInstances = canUseInstancesSection(permissions);
@@ -377,7 +370,9 @@ function InstanceDetail({permissions}: { permissions: ReadonlySet<string> }) {
             <div className="resource-icon large">{c.icon || '▦'}</div>
             <div><h3>{c.display_name}</h3><p className="muted">{Object.keys(c.files || {}).length} {t('files')}</p>
                 <code>{c.dir_name}</code></div>
-        </div>)}</div> : <Empty text="noConfigurationsYet"/>}</Card>{edit &&
+        </div>)}</div> : <Empty text="noConfigurationsYet"/>}</Card>
+        {hasPermission(permissions, 'instance.update') &&
+            <BuildFiles kind="instance" id={id} canPick={hasPermission(permissions, 'file.list')}/>}{edit &&
         <Modal title="editInstance" onClose={() => setEdit(false)}>
             <form onSubmit={update} className="form-grid"><label>{t('name')}<input name="display_name"
                                                                                    defaultValue={instance.display_name}
@@ -394,11 +389,6 @@ function InstanceDetail({permissions}: { permissions: ReadonlySet<string> }) {
                 </div>
             </form>
         </Modal>}</>
-}
-
-function Empty({text}: { text: string }) {
-    const {t} = useI18n();
-    return <div className="empty"><FolderOpen size={28}/><span>{t(text)}</span></div>
 }
 
 function Instances({permissions}: { permissions: ReadonlySet<string> }) {
@@ -553,6 +543,8 @@ function Configurations({permissions}: { permissions: ReadonlySet<string> }) {
                 <code>{c.dir_name}</code>
                 <div className="resource-actions">
                     {hasPermission(permissions, 'configuration.update') &&
+                        <NavLink className="text-btn" to={`/configurations/${c.id}`}>{t('buildContents')}</NavLink>}
+                    {hasPermission(permissions, 'configuration.update') &&
                         <button className="text-btn" onClick={async () => {
                             try {
                                 const detail = await api<Configuration>(`/api/v1/configuration/${c.id}`);
@@ -596,6 +588,22 @@ function Configurations({permissions}: { permissions: ReadonlySet<string> }) {
             </div>
         </form>
     </Modal>}</>
+}
+
+function ConfigurationDetail({permissions}: { permissions: ReadonlySet<string> }) {
+    const {t} = useI18n();
+    const id = useLocation().pathname.split('/')[2];
+    const [config, setConfig] = useState<Configuration | null>(null);
+    const [error, setError] = useState('');
+    useEffect(() => {
+        api<Configuration>(`/api/v1/configuration/${id}`).then(setConfig).catch(e => setError(e.message));
+    }, [id]);
+    if (error) return <ErrorAlert message={error} onClose={() => setError('')}/>;
+    if (!config) return <div className="loading">{t('loadingConfiguration')}</div>;
+    return <><Title title={config.display_name} subtitle="buildContents" action={<div className="modal-actions">
+        <NavLink className="secondary" to={`/instances/${config.instance_id}`}>{t('sharedFiles')}</NavLink>
+        <NavLink className="secondary" to="/configurations">{t('back')}</NavLink>
+    </div>}/><BuildFiles kind="configuration" id={id} canPick={hasPermission(permissions, 'file.list')}/></>;
 }
 
 function Groups({permissions}: { permissions: ReadonlySet<string> }) {
@@ -1075,6 +1083,15 @@ const apiRoutes: ApiRoute[] = [
     {method: 'PATCH', path: '/api/v1/configuration/{config_id}', note: 'update configuration'},
     {method: 'DELETE', path: '/api/v1/configuration/{config_id}', note: 'delete configuration'},
     {method: 'GET', path: '/api/v1/download/{config_id}/{filepath}', note: 'download file'},
+    {method: 'GET', path: '/api/v1/files', note: 'list stored files'},
+    {method: 'POST', path: '/api/v1/files/import', note: 'import files from import/'},
+    {method: 'DELETE', path: '/api/v1/files/{sha256}', note: 'delete stored file'},
+    {method: 'GET', path: '/api/v1/instance/{instance_id}/files', note: 'shared files'},
+    {method: 'PUT', path: '/api/v1/instance/{instance_id}/files', note: 'set shared files'},
+    {method: 'DELETE', path: '/api/v1/instance/{instance_id}/files?path=', note: 'remove shared file'},
+    {method: 'GET', path: '/api/v1/configuration/{config_id}/files', note: 'configuration files'},
+    {method: 'PUT', path: '/api/v1/configuration/{config_id}/files', note: 'set configuration files'},
+    {method: 'DELETE', path: '/api/v1/configuration/{config_id}/files?path=', note: 'reset configuration file'},
     {method: 'GET', path: '/api/v1/groups?limit=100', note: 'list groups'},
     {method: 'POST', path: '/api/v1/groups', note: 'create group'},
     {method: 'GET', path: '/api/v1/groups/{name}', note: 'get group'},
@@ -1152,26 +1169,6 @@ function ApiExplorer() {
     </>;
 }
 
-function Title({title, subtitle, action}: { title: string; subtitle: string; action?: React.ReactNode }) {
-    const {t} = useI18n();
-    return <div className="page-title">
-        <div><span className="eyebrow">{t('management')}</span><h1>{t(title)}</h1><p className="muted">{t(subtitle)}</p>
-        </div>
-        {action}</div>
-}
-
-function Modal({title, onClose, children}: { title: string; onClose: () => void; children: React.ReactNode }) {
-    const {t} = useI18n();
-    return <div className="backdrop" onMouseDown={e => e.target === e.currentTarget && onClose()}>
-        <div className="modal">
-            <div className="modal-head"><h2>{t(title)}</h2>
-                <button className="icon-btn" onClick={onClose}><X size={18}/></button>
-            </div>
-            {children}
-        </div>
-    </div>
-}
-
 export default function App() {
     const [profile, setProfile] = useState<Profile | null>(null);
     const [permissions, setPermissions] = useState<Set<string> | null>(null);
@@ -1218,7 +1215,12 @@ export default function App() {
     let page: React.ReactNode = path.startsWith('/instances/') ? guard(canManageInstances, <InstanceDetail
         permissions={permissions}/>) : path === '/instances' ?
         guard(canManageInstances, <Instances
-            permissions={permissions}/>) : path === '/configurations' ? guard(canManageConfigurations, <Configurations
+            permissions={permissions}/>) : path.startsWith('/configurations/') ?
+            guard(canManageConfigurations && hasPermission(permissions, 'configuration.update'),
+                <ConfigurationDetail permissions={permissions}/>) : path === '/files' ?
+            guard(hasPermission(permissions, 'file.list'), <FilesPage
+                canUpload={hasPermission(permissions, 'file.create')}
+                canDelete={hasPermission(permissions, 'file.delete')}/>) : path === '/configurations' ? guard(canManageConfigurations, <Configurations
             permissions={permissions}/>) : path === '/groups' ?
             guard(hasPermission(permissions, 'group.list'), <Groups
                 permissions={permissions}/>) : path === '/moderation' ? guard(canModerate, <Moderation

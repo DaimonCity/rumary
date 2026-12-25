@@ -1,10 +1,8 @@
 use crate::error::AppResult;
 use crate::service::auth::AuthenticatedUser;
-use crate::service::file::FileHandle;
 use crate::service::totp::TotpService;
 use async_trait::async_trait;
 use rumary_dto::domain::api::value_object::auth::tokens::TokenId;
-use rumary_dto::domain::api::value_object::configuration::ConfigurationId;
 use rumary_dto::domain::api::value_object::user::UserId;
 use rumary_dto::domain::api::{BanId, LoginOutcome, User, UserBan, UserSession};
 use rumary_dto::dto::api::request::{
@@ -12,7 +10,6 @@ use rumary_dto::dto::api::request::{
     TotpLoginRequest,
 };
 use rumary_dto::dto::api::response::{SessionTokensResponse, WsTicketResponse};
-use std::path::Path;
 
 #[async_trait]
 pub trait AuthProvider: Send + Sync {
@@ -78,16 +75,4 @@ pub trait UserProfileProvider: Send + Sync {
     async fn get(&self, user_id: UserId) -> Result<User, Self::Error>;
     
     async fn delete(&self, user_id: UserId) -> Result<(), Self::Error>;
-}
-
-#[async_trait]
-pub trait FileResolver: Send + Sync {
-    // Метод возвращает не просто PathBuf, а некий абстрактный FileHandle
-    // который сервис может использовать для открытия потока.
-    async fn resolve_file(
-        &self,
-        config_uuid: ConfigurationId,
-        requested_path: &Path,
-        // access_level: u16,
-    ) -> AppResult<FileHandle>;
 }

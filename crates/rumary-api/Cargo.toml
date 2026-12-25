@@ -12,7 +12,7 @@ serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
@@ -31,5 +31,8 @@ chacha20poly1305 = "0.11.0-rc.3"
 rand = "0.10"
 totp-rs = { version = "6.0.0", features = ["otpauth", "gen_secret"] }
 hex = "0.4.3"
+sha1 = "0.11.0"
+sha2 = "0.11.0"
+futures-util = "0.3"
 moka = "0.12.15"
 

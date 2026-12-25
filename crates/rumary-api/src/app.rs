@@ -3,12 +3,12 @@ use crate::error::{AppError, AppResult};
 use crate::repo::db::PostgresRepo;
 use crate::repo::repository::{
     ConfigurationRepository, InstanceRepository, SessionRepository, SettingsRepository,
-    TotpRepository, UserRepository, ModerationRepository,
+    StorageRepository, TotpRepository, UserRepository, ModerationRepository,
 };
 use crate::service::api;
 use crate::service::auth::AuthService;
 use crate::service::configurations::ConfigurationService;
-use crate::service::file::{FileService, LocalFileResolver};
+use crate::service::file::FileService;
 use crate::service::group_read::GroupsReadFacade;
 use crate::service::instances::InstanceService;
 use crate::service::moderation::ModerationService;
@@ -17,7 +17,6 @@ use crate::service::permissions_admin::PermissionsAdminFacade;
 use crate::service::settings::SettingsService;
 use crate::service::totp::TotpService;
 use crate::service::userprofile::UserProfileService;
-use crate::services::FileResolver;
 use crate::state::AppState;
 use rumary_perms::{
     GroupDirectory, PermissionAdmin, PermissionService, PermissionStore, ResourceAclStore,
@@ -52,6 +51,7 @@ pub struct Repositories {
     perms_admin_repo: Arc<dyn PermissionAdmin>,
     group_dir_repo: Arc<dyn GroupDirectory>,
     moderation_repo: Arc<dyn ModerationRepository<Error = AppError>>,
+    storage_repo: Arc<dyn StorageRepository<Error = AppError>>,
 }
 
 impl Repositories {
@@ -67,6 +67,7 @@ impl Repositories {
         let perms_admin_repo: Arc<dyn PermissionAdmin> = repo.clone();
         let group_dir_repo: Arc<dyn GroupDirectory> = repo.clone();
         let moderation_repo: Arc<dyn ModerationRepository<Error = AppError>> = repo.clone();
+        let storage_repo: Arc<dyn StorageRepository<Error = AppError>> = repo.clone();
 
         Self {
             user_repo,
@@ -80,6 +81,7 @@ impl Repositories {
             perms_admin_repo,
             group_dir_repo,
             moderation_repo,
+            storage_repo,
         }
     }
 }
@@ -131,12 +133,6 @@ impl Application {
             moderation.clone(),
         ));
 
-        let local = LocalFileResolver::new(
-            repositories.configuration_repo.clone(),
-            repositories.instance_repo.clone(),
-            repositories.settings_repo.clone(),
-        );
-
         let totp = Arc::new(TotpService::new(
             repositories.totp_repo.clone(),
             config.totp_secret_key(),
@@ -147,9 +143,10 @@ impl Application {
             repositories.totp_repo,
         ));
 
-        let resolver: Arc<dyn FileResolver> = Arc::from(local);
-
-        let file = Arc::new(FileService::new(resolver));
+        let file = Arc::new(FileService::new(
+            repositories.storage_repo,
+            repositories.settings_repo.clone(),
+        ));
 
         let settings = Arc::new(SettingsService::new(repositories.settings_repo));
 
