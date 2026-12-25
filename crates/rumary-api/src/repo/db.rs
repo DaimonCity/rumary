@@ -34,6 +34,7 @@ pub struct PostgresRepo {
 struct UserRow {
     user_id: Uuid,
     login: String,
+    locale: String,
     nickname: String,
     password_hash: String,
     token_version: i32,
@@ -47,6 +48,7 @@ impl TryFrom<UserRow> for User {
         Ok(Self {
             id: UserId::from(row.user_id),
             login: row.login.try_into()?,
+            locale: row.locale,
             nickname: row.nickname.try_into()?,
             password_hash: PasswordHash::from_stored(row.password_hash),
             token_version: row.token_version,
@@ -161,6 +163,11 @@ impl PostgresRepo {
         Ok(Self { pool })
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
     pub fn get_pool(&self) -> Pool<Postgres> {
         self.pool.clone()
     }
@@ -181,7 +188,7 @@ impl UserRepository for PostgresRepo {
             r#"
             INSERT INTO users (login, nickname, password_hash, is_public)
             VALUES ($1, $2, $3, false)
-            RETURNING user_id, login, nickname, password_hash, token_version, is_public
+            RETURNING user_id, login, nickname, password_hash, token_version, is_public, locale
             "#,
         )
         .bind(String::from(user.login))
@@ -204,7 +211,7 @@ impl UserRepository for PostgresRepo {
 
     async fn find_user(&self, user_id: UserId) -> AppResult<Option<User>> {
         let row: Option<UserRow> = sqlx::query_as(
-            "SELECT user_id, login, nickname, password_hash, token_version, is_public FROM users WHERE user_id = $1",
+            "SELECT user_id, login, nickname, password_hash, token_version, is_public, locale FROM users WHERE user_id = $1",
         )
         .bind(Uuid::from(user_id))
         .fetch_optional(&self.pool)
@@ -214,7 +221,7 @@ impl UserRepository for PostgresRepo {
 
     async fn find_user_by_login(&self, login: Login) -> AppResult<Option<User>> {
         let row: Option<UserRow> = sqlx::query_as(
-            "SELECT user_id, login, nickname, password_hash, token_version, is_public FROM users WHERE login = $1",
+            "SELECT user_id, login, nickname, password_hash, token_version, is_public, locale FROM users WHERE login = $1",
         )
         .bind(login.as_str())
         .fetch_optional(&self.pool)
@@ -232,7 +239,7 @@ impl UserRepository for PostgresRepo {
 
     async fn list_users(&self) -> AppResult<Vec<User>> {
         let rows: Vec<UserRow> = sqlx::query_as(
-            "SELECT user_id, login, nickname, password_hash, token_version, is_public FROM users ORDER BY login",
+            "SELECT user_id, login, nickname, password_hash, token_version, is_public, locale FROM users ORDER BY login",
         )
         .fetch_all(&self.pool)
         .await?;

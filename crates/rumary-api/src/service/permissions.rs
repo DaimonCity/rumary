@@ -49,6 +49,21 @@ impl ResourceAction {
             Self::Unban => "unban",
         }
     }
+
+    /// Какой доступ к записи нужен для действия. Без `_ =>`: про новое
+    /// действие придётся решить явно, а не получить чтение по умолчанию.
+    fn required_mode(self) -> AccessMode {
+        match self {
+            Self::Get | Self::List | Self::Download => AccessMode::ReadOnly,
+            Self::Create
+            | Self::Update
+            | Self::Delete
+            | Self::Share
+            | Self::Ban
+            | Self::BanPermanent
+            | Self::Unban => AccessMode::ReadWrite,
+        }
+    }
 }
 
 pub struct PermissionsFacade {
@@ -106,7 +121,8 @@ impl PermissionsFacade {
     /// вызывающий код уже прочитал вместе с записью. Публичный ресурс
     /// проходит ACL-проверку без похода в `resource_access`, но RBAC-гейт
     /// остаётся: "публичный" значит "доступен всем, кому вообще можно читать
-    /// ресурсы этого типа", а не "доступен анониму".
+    /// ресурсы этого типа", а не "доступен анониму". На запись публичность
+    /// не распространяется: для неё нужен грант `ReadWrite` или bypass.
     pub async fn require_resource_access(
         &self,
         actor_id: PermsUserId,
@@ -118,7 +134,9 @@ impl PermissionsFacade {
         self.require_action(actor_id, resource.resource_type(), action, ctx)
             .await?;
 
-        if is_public {
+        let required = action.required_mode();
+
+        if is_public && !required.can_write() {
             return Ok(());
         }
 
@@ -126,7 +144,7 @@ impl PermissionsFacade {
 
         let allowed = self
             .acl
-            .is_allowed_with_bypass(&self.perms, resource, actor_id, &roles)
+            .is_allowed_with_bypass(&self.perms, resource, actor_id, &roles, required)
             .await?;
 
         if allowed {

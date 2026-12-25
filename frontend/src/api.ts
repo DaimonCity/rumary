@@ -55,21 +55,35 @@ export const setAuthToken = (value: string | null) => {
     value ? localStorage.setItem('rumary_access_token', value) : localStorage.removeItem('rumary_access_token');
 };
 
-async function refresh() {
+async function requestRefresh() {
     const r = await fetch('/api/v1/auth/refresh', {method: 'POST', credentials: 'include'});
     if (!r.ok) throw new Error('sessionExpired');
     const d = await r.json();
     setAuthToken(d.access_token);
 }
 
+let refreshing: Promise<void> | null = null;
+
+// The server rotates the refresh token, so parallel 401s must share one refresh:
+// a second request with the old cookie would be rejected and log the user out.
+function refresh(usedToken: string | null): Promise<void> {
+    // The token was already replaced while this request was in flight.
+    if (token && token !== usedToken) return Promise.resolve();
+    refreshing ??= requestRefresh().finally(() => {
+        refreshing = null;
+    });
+    return refreshing;
+}
+
 export async function api<T = unknown>(path: string, init: RequestInit = {}, retry = true): Promise<T> {
     const headers = new Headers(init.headers);
     if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
-    if (token) headers.set('Authorization', `Bearer ${token}`);
+    const usedToken = token;
+    if (usedToken) headers.set('Authorization', `Bearer ${usedToken}`);
     const r = await fetch(path, {...init, headers, credentials: 'include'});
     if (r.status === 401 && retry && !path.startsWith('/api/v1/auth/')) {
         try {
-            await refresh();
+            await refresh(usedToken);
             return api<T>(path, init, false);
         } catch {
             setAuthToken(null);
@@ -91,11 +105,12 @@ export async function api<T = unknown>(path: string, init: RequestInit = {}, ret
 
 export async function apiBlob(path: string, init: RequestInit = {}, retry = true): Promise<Blob> {
     const headers = new Headers(init.headers);
-    if (token) headers.set('Authorization', `Bearer ${token}`);
+    const usedToken = token;
+    if (usedToken) headers.set('Authorization', `Bearer ${usedToken}`);
     const r = await fetch(path, {...init, headers, credentials: 'include'});
     if (r.status === 401 && retry && !path.startsWith('/api/v1/auth/')) {
         try {
-            await refresh();
+            await refresh(usedToken);
             return apiBlob(path, init, false);
         } catch {
             setAuthToken(null);

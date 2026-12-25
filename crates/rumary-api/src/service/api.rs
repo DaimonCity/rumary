@@ -51,6 +51,33 @@ use uuid::Uuid;
 
 const REFRESH_TOKEN_COOKIE: &str = "refresh_token";
 const REFRESH_TOKEN_ID_COOKIE: &str = "refresh_token_id";
+const UI_PERMISSION_KEYS: &[&str] = &[
+    "*",
+    "instance.list",
+    "instance.create",
+    "instance.update",
+    "instance.delete",
+    "instance.configurations.list",
+    "configuration.get",
+    "configuration.create",
+    "configuration.update",
+    "configuration.delete",
+    "configuration.download",
+    "user.ban",
+    "user.ban.permanent",
+    "user.unban",
+    "settings.instance_path.update",
+    "settings.instance_path.delete",
+    "group.list",
+    "group.get",
+    "group.create",
+    "group.delete",
+    "group.weight.update",
+    "group.permissions.update",
+    "group.parents.update",
+    "group.members.create",
+    "group.members.delete",
+];
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -297,33 +324,12 @@ async fn user_get_me(
     user_get(Path(*auth_user.id), State(state), auth_user).await
 }
 
-const UI_PERMISSION_KEYS: &[&str] = &[
-    "*",
-    "instance.list",
-    "instance.create",
-    "instance.update",
-    "instance.delete",
-    "instance.configurations.list",
-    "configuration.get",
-    "configuration.create",
-    "configuration.update",
-    "configuration.delete",
-    "configuration.download",
-    "user.ban",
-    "user.ban.permanent",
-    "user.unban",
-    "settings.instance_path.update",
-    "settings.instance_path.delete",
-    "group.list",
-    "group.get",
-    "group.create",
-    "group.delete",
-    "group.weight.update",
-    "group.permissions.update",
-    "group.parents.update",
-    "group.members.create",
-    "group.members.delete",
-];
+async fn user_update_me(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthenticatedUser,
+) -> AppResult<http::status::StatusCode> {
+    todo!()
+}
 
 async fn user_capabilities(
     State(state): State<Arc<AppState>>,
@@ -480,17 +486,20 @@ async fn delete_me(
         )
         .await?;
 
-
     let is_valid = user.password_hash.verify(&payload.password)?;
     if !is_valid {
-        return Err(AppError::Unauthorized("invalid password".to_string()));
+        // не 401: сессия действительна, клиент не должен обновлять её и повторять запрос
+        return Err(AppError::Forbidden("invalid password".to_string()));
     }
 
-    delete_user(State(state.clone()), auth_user, Path(user_id.into())).await?;
+    state.user_profile.delete(user_id).await?;
+    state.perms.cleanup_deleted_resource(&resource).await?;
 
-    Ok(clear_session_cookies(jar, &state.clone()))
+    Ok(clear_session_cookies(jar, &state))
 }
 
+/// Ключ Права: user.delete (RBAC) + ACL + строгая проверка ранга.
+/// Только для чужих профилей: свой удаляется через `delete_me`, с паролем.
 async fn delete_user(
     State(state): State<Arc<AppState>>,
     auth_user: AuthenticatedUser,
@@ -498,6 +507,12 @@ async fn delete_user(
 ) -> AppResult<http::StatusCode> {
     let target_id = user_id.into();
     let actor_id = auth_user.id;
+
+    if actor_id == target_id {
+        return Err(AppError::Forbidden(
+            "use /api/v1/users/me to delete your own account".to_string(),
+        ));
+    }
 
     let target_user = state.user_profile.get(target_id).await?;
     let resource = target_user.resource_ref()?;
@@ -513,6 +528,13 @@ async fn delete_user(
         )
         .await?;
 
+    // `user.*` включает bypass_acl, поэтому без ранга admin удалил бы owner.
+    require_outranks(
+        state.perms.service().store().as_ref(),
+        actor_id.into(),
+        target_id.into(),
+    )
+    .await?;
 
     state.user_profile.delete(target_id).await?;
     state.perms.cleanup_deleted_resource(&resource).await?;
@@ -1001,6 +1023,8 @@ async fn update_group_weight(
 
     let name = parse_group_name(&group_name)?;
     let weight = GroupWeight::new(payload.weight)?;
+    // текущий вес: иначе admin понизил бы owner и получил власть над ней
+    require_actor_outweighs_group(&state, user_id.into(), &name, "change weight of").await?;
     require_actor_outweighs(&state, user_id.into(), weight, "assign").await?;
     state.perms_admin.update_group_weight(&name, weight).await?;
 
@@ -1407,4 +1431,320 @@ fn parse_group_name(raw: &str) -> AppResult<GroupName> {
 
 fn parse_permission_key(raw: &str) -> AppResult<PermissionKey> {
     Ok(PermissionKey::try_from(raw).map_err(PermissionError::from)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::test_state;
+    use rumary_dto::domain::perms::value_object::resource::ResourceId;
+    use rumary_dto::domain::perms::{AccessMode, ResourceRef};
+
+    const PASSWORD: &str = "Str0ng-Passw0rd!";
+
+    async fn new_user(state: &AppState, group: &str) -> (AuthenticatedUser, String) {
+        let login = format!("u{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let tokens = state
+            .auth
+            .register(RegisterRequest {
+                nickname: login.clone(),
+                login: login.clone(),
+                password: PASSWORD.to_string(),
+            })
+            .await
+            .expect("register");
+        let user = state
+            .auth
+            .authenticate_access_token(&tokens.access_token)
+            .await
+            .expect("authenticate");
+        state
+            .perms_admin
+            .add_user_to_group(
+                user.id.into(),
+                &parse_group_name(group).unwrap(),
+                &ContextSet::empty(),
+                None,
+            )
+            .await
+            .expect("add to group");
+        // как в обработчике `register`: доступ к собственному профилю
+        let profile = state.user_profile.get(user.id).await.expect("load profile");
+        state
+            .perms
+            .register_created_resource(user.id.into(), &profile.resource_ref().unwrap(), &[])
+            .await
+            .expect("grant own profile");
+        (user, login)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn totp_login_requires_password_ticket() {
+        let (state, pool) = test_state().await;
+        let (user, login) = new_user(&state, "user").await;
+        let totp = state.totp.enable_for_user(user.id).await.unwrap();
+        let code = || totp.generate_current().to_string();
+        state
+            .totp
+            .confirm_for_user(user.id, code().try_into().unwrap())
+            .await
+            .unwrap();
+
+        let ticket = async || {
+            let payload = LoginRequest {
+                login: login.clone(),
+                password: PASSWORD.to_string(),
+            };
+            match state.auth.login(payload, &state.totp).await.unwrap() {
+                LoginOutcome::TotpRequired(response) => response.totp_ticket,
+                LoginOutcome::Tokens(_) => panic!("totp must be required"),
+            }
+        };
+        // confirm уже израсходовал текущий шаг, повторный код иначе отклонят
+        let reset_step = async || {
+            sqlx::query("UPDATE user_totp SET step = 0 WHERE user_id = $1")
+                .bind(*user.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        };
+        let verify = async |totp_ticket: String, totp_code: String| {
+            let payload = TotpLoginRequest { totp_ticket, totp_code };
+            state.auth.verify_totp(payload, &state.totp).await
+        };
+
+        // верный код без проверенного пароля ничего не даёт
+        reset_step().await;
+        assert!(matches!(
+            verify(user.id.to_string(), code()).await,
+            Err(AppError::Unauthorized(_))
+        ));
+
+        let valid_ticket = ticket().await;
+        // билет не заменяет access-токен, и наоборот
+        assert!(state.auth.authenticate_access_token(&valid_ticket).await.is_err());
+        let ws_ticket = state.auth.issue_ws_ticket(user.id).await.unwrap().ws_ticket;
+        assert!(state.auth.authenticate_access_token(&ws_ticket).await.is_err());
+        assert!(verify(ws_ticket, code()).await.is_err());
+
+        let tokens = verify(valid_ticket, code()).await.expect("ticket and code are valid");
+        assert!(verify(tokens.access_token, code()).await.is_err());
+
+        // после пяти неудач не помогает и верный код
+        let ticket = ticket().await;
+        let wrong = if code() == "000000" { "000001" } else { "000000" };
+        for _ in 0..5 {
+            assert!(verify(ticket.clone(), wrong.to_string()).await.is_err());
+        }
+        reset_step().await;
+        assert!(verify(ticket, code()).await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn admin_cannot_change_weight_of_heavier_group() {
+        let (state, _) = test_state().await;
+        let (admin, _) = new_user(&state, "admin").await;
+        let set_weight = async |group: &str, weight: i32| {
+            update_group_weight(
+                State(state.clone()),
+                Path(group.to_string()),
+                admin.clone(),
+                Json(UpdateGroupWeightRequest { weight }),
+            )
+            .await
+        };
+
+        for group in ["owner", "admin"] {
+            assert!(matches!(set_weight(group, 1).await, Err(AppError::Forbidden(_))));
+        }
+        // группу легче своей менять по-прежнему можно
+        assert!(set_weight("moder", 10).await.is_ok());
+        assert!(matches!(set_weight("moder", 20).await, Err(AppError::Forbidden(_))));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn deleting_another_user_requires_higher_rank() {
+        let (state, _) = test_state().await;
+        let (admin, _) = new_user(&state, "admin").await;
+        let (peer, _) = new_user(&state, "admin").await;
+        let (owner, _) = new_user(&state, "owner").await;
+        let (user, _) = new_user(&state, "user").await;
+        let delete = async |actor: &AuthenticatedUser, target: &AuthenticatedUser| {
+            delete_user(State(state.clone()), actor.clone(), Path(*target.id)).await
+        };
+
+        for target in [&owner, &peer] {
+            assert!(matches!(delete(&admin, target).await, Err(AppError::Forbidden(_))));
+            assert!(state.user_profile.get(target.id).await.is_ok());
+        }
+        assert!(delete(&admin, &user).await.is_ok());
+        assert!(state.user_profile.get(user.id).await.is_err());
+
+        assert!(delete(&owner, &peer).await.is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn refresh_rotates_session() {
+        let (state, _) = test_state().await;
+        let (user, login) = new_user(&state, "user").await;
+        let payload = LoginRequest { login, password: PASSWORD.to_string() };
+        let LoginOutcome::Tokens(tokens) = state.auth.login(payload, &state.totp).await.unwrap()
+        else {
+            panic!("totp is not enabled");
+        };
+        let old_jar = with_session_cookies(CookieJar::new(), &state, &tokens);
+
+        let forged = old_jar.clone().add(Cookie::new(REFRESH_TOKEN_COOKIE, "forged"));
+        assert!(matches!(
+            refresh(State(state.clone()), forged).await,
+            Err(AppError::Unauthorized(_))
+        ));
+
+        let (new_jar, Json(response)) = refresh(State(state.clone()), old_jar.clone())
+            .await
+            .expect("valid refresh token");
+        let refreshed = state
+            .auth
+            .authenticate_access_token(&response.access_token)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.id, user.id);
+
+        // старый токен погашен, новый работает
+        assert!(refresh(State(state.clone()), old_jar).await.is_err());
+        assert!(refresh(State(state.clone()), new_jar).await.is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn login_does_not_reveal_whether_user_exists() {
+        let (state, _) = test_state().await;
+        let (_, login) = new_user(&state, "user").await;
+        let attempt = async |login: &str| {
+            let payload = LoginRequest { login: login.to_string(), password: "wrong".to_string() };
+            let started = std::time::Instant::now();
+            let error = state.auth.login(payload, &state.totp).await.err().expect("must fail");
+            assert!(matches!(error, AppError::Unauthorized(_)));
+            (error.to_string(), started.elapsed())
+        };
+
+        // первый вызов создаёт запасной хеш
+        attempt("unknown_user").await;
+        let (unknown, unknown_time) = attempt("unknown_user").await;
+        let (existing, existing_time) = attempt(&login).await;
+        assert_eq!(unknown, existing);
+        // без проверки bcrypt ответ был бы быстрее на порядки
+        assert!(unknown_time * 4 > existing_time, "{unknown_time:?} vs {existing_time:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn wrong_totp_code_in_setup_is_forbidden() {
+        let (state, _) = test_state().await;
+        let (user, _) = new_user(&state, "user").await;
+        let totp = state.totp.enable_for_user(user.id).await.unwrap();
+        let wrong = if totp.check_current("000000").is_some() { "000001" } else { "000000" };
+        let code: TotpCode = wrong.to_string().try_into().unwrap();
+
+        assert!(matches!(
+            state.totp.confirm_for_user(user.id, code).await,
+            Err(AppError::Forbidden(_))
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn deleting_own_account_requires_password() {
+        let (state, _) = test_state().await;
+
+        for group in ["user", "owner"] {
+            let (user, _) = new_user(&state, group).await;
+            let delete_self = async |password: &str| {
+                let payload = DeleteMeRequest { password: password.to_string() };
+                delete_me(State(state.clone()), CookieJar::new(), user.clone(), Json(payload)).await
+            };
+
+            // общий маршрут пароль не спрашивает, поэтому себя через него не удалить
+            assert!(matches!(
+                delete_user(State(state.clone()), user.clone(), Path(*user.id)).await,
+                Err(AppError::Forbidden(_))
+            ));
+            assert!(matches!(delete_self("wrong").await, Err(AppError::Forbidden(_))));
+            assert!(state.user_profile.get(user.id).await.is_ok());
+
+            assert!(delete_self(PASSWORD).await.is_ok());
+            assert!(state.user_profile.get(user.id).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn acl_distinguishes_read_and_write() {
+        let (state, _) = test_state().await;
+        let (author, _) = new_user(&state, "user").await;
+        let (reader, _) = new_user(&state, "user").await;
+
+        // право роли на update без bypass_acl: решает именно ACL
+        for user in [&author, &reader] {
+            state
+                .perms_admin
+                .set_user_permission(
+                    user.id.into(),
+                    &parse_permission_key("configuration.update").unwrap(),
+                    NodeValue::Allow,
+                    &ContextSet::empty(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let can = async |user: &AuthenticatedUser, resource: &ResourceRef, action, is_public| {
+            state
+                .perms
+                .can_access_resource(user.id.into(), resource, action, is_public, &ContextSet::empty())
+                .await
+        };
+        let (get, update) = (ResourceAction::Get, ResourceAction::Update);
+
+        let targets = [
+            ShareTarget::Users(vec![reader.id.into()]),
+            ShareTarget::Role(parse_group_name("user").unwrap()),
+            ShareTarget::MinRank(GroupWeight::new(0).unwrap()),
+        ];
+        for target in targets {
+            let resource = ResourceRef::new(
+                ResourceType::try_from("configuration").unwrap(),
+                ResourceId::from(Uuid::new_v4()),
+            );
+            state
+                .perms
+                .register_created_resource(author.id.into(), &resource, &[])
+                .await
+                .unwrap();
+            assert!(can(&author, &resource, update, false).await);
+            assert!(!can(&reader, &resource, get, false).await);
+            // публичность открывает чтение, но не запись
+            assert!(can(&reader, &resource, get, true).await);
+            assert!(!can(&reader, &resource, update, true).await);
+
+            let share = async |mode| {
+                state
+                    .perms
+                    .share_resource(author.id.into(), &resource, &target, mode)
+                    .await
+                    .unwrap();
+            };
+            share(AccessMode::ReadOnly).await;
+            assert!(can(&reader, &resource, get, false).await);
+            assert!(!can(&reader, &resource, update, false).await);
+
+            share(AccessMode::ReadWrite).await;
+            assert!(can(&reader, &resource, update, false).await);
+        }
+    }
 }

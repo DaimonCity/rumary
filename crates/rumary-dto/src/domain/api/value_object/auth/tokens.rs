@@ -34,7 +34,7 @@ impl TokenHash {
     }
 
     pub fn verify(&self, token: &str) -> Result<bool, PasswordHashError> {
-        verify(&self.0, token).map_err(PasswordHashError::VerifyingFailed)
+        verify(token, &self.0).map_err(PasswordHashError::VerifyingFailed)
     }
 
     pub fn from_stored(value: String) -> Self {
@@ -56,5 +56,18 @@ impl Display for TokenId {
 impl Display for TokenHash {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_hash_accepts_only_its_own_token() {
+        let hash = TokenHash::new("refresh-token".to_string()).unwrap();
+
+        assert!(hash.verify("refresh-token").unwrap());
+        assert!(!hash.verify("other-token").unwrap());
     }
 }

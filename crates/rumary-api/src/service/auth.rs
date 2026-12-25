@@ -8,7 +8,8 @@ use axum::extract::{FromRef, FromRequestParts};
 use chrono::{Duration, Utc};
 use http::header;
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
-use rumary_dto::domain::api::{LoginOutcome, User, UserSession};
+use moka::future::Cache;
+use rumary_dto::domain::api::{LoginOutcome, TotpTicketClaims, User, UserSession};
 use rumary_dto::domain::api::{NewUser, RefreshSessionUpdate};
 use rumary_dto::domain::api::{WsTicketClaims, WsTicketV2Claims};
 use rumary_dto::domain::api::value_object::auth::expiration_time::ExpirationTime;
@@ -18,9 +19,20 @@ use rumary_dto::dto::api::request::{
     ClaimsV2Request, LoginRequest, RegisterRequest, TotpLoginRequest,
 };
 use rumary_dto::dto::api::response::{ClaimsV2Response, SessionTokensResponse, TotpRequiredResponse, WsTicketResponse};
-use rumary_dto::impl_new;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicU32, Ordering};
 use uuid::Uuid;
+
+/// Хеш для входа с неизвестным логином: та же стоимость bcrypt, что у настоящих.
+static DUMMY_PASSWORD_HASH: LazyLock<PasswordHash> = LazyLock::new(|| {
+    PasswordHash::try_from("Dummy-Passw0rd!".to_string()).expect("dummy password is valid")
+});
+
+const TOTP_TICKET_PURPOSE: &str = "totp";
+const TOTP_TICKET_TTL_SECONDS: i64 = 300;
+const TOTP_MAX_ATTEMPTS: u32 = 5;
+const TOTP_ATTEMPTS_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
+const TOTP_ATTEMPTS_CAPACITY: u64 = 50_000;
 
 #[derive(Clone)]
 pub struct AuthService {
@@ -31,17 +43,83 @@ pub struct AuthService {
     refresh_token_ttl_days: i64,
     ws_ticket_ttl_seconds: i64,
     moderation: Arc<dyn ModerationProvider<Error = AppError>>,
+    /// Попытки ввода TOTP-кода: без лимита шесть цифр можно перебрать.
+    totp_attempts: Cache<Uuid, Arc<AtomicU32>>,
 }
 
-impl_new!(AuthService, user_repo: Arc<dyn UserRepository<Error = AppError>>,
+impl AuthService {
+    pub fn new(
+        user_repo: Arc<dyn UserRepository<Error = AppError>>,
         session_repo: Arc<dyn SessionRepository<Error = AppError>>,
         jwt_secret: String,
         access_token_ttl_minutes: i64,
         refresh_token_ttl_days: i64,
         ws_ticket_ttl_seconds: i64,
-        moderation: Arc<dyn ModerationProvider<Error = AppError>>);
+        moderation: Arc<dyn ModerationProvider<Error = AppError>>,
+    ) -> Self {
+        Self {
+            user_repo,
+            session_repo,
+            jwt_secret,
+            access_token_ttl_minutes,
+            refresh_token_ttl_days,
+            ws_ticket_ttl_seconds,
+            moderation,
+            totp_attempts: Cache::builder()
+                .max_capacity(TOTP_ATTEMPTS_CAPACITY)
+                .time_to_live(TOTP_ATTEMPTS_WINDOW)
+                .build(),
+        }
+    }
 
-impl AuthService {
+    fn issue_totp_ticket(&self, user: &User) -> AppResult<String> {
+        let now = Utc::now();
+        let claims = TotpTicketClaims {
+            sub: user.id.to_string(),
+            ver: user.token_version,
+            purpose: TOTP_TICKET_PURPOSE.to_string(),
+            exp: (now + Duration::seconds(TOTP_TICKET_TTL_SECONDS)).timestamp() as usize,
+            iat: now.timestamp() as usize,
+        };
+
+        encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(self.jwt_secret.as_bytes()),
+        )
+        .map_err(|_| AppError::Token("failed to encode totp ticket".to_string()))
+    }
+
+    /// Пользователь, который уже прошёл проверку пароля.
+    async fn authenticate_totp_ticket(&self, ticket: &str) -> AppResult<User> {
+        let invalid = || AppError::Unauthorized("invalid totp ticket".to_string());
+
+        let claims = decode::<TotpTicketClaims>(
+            ticket,
+            &DecodingKey::from_secret(self.jwt_secret.as_bytes()),
+            &Validation::default(),
+        )
+        .map_err(|_| invalid())?
+        .claims;
+
+        if claims.purpose != TOTP_TICKET_PURPOSE {
+            return Err(invalid());
+        }
+
+        let user_id = Uuid::parse_str(&claims.sub).map_err(|_| invalid())?;
+        let user = self
+            .user_repo
+            .find_user(user_id.into())
+            .await?
+            .ok_or_else(invalid)?;
+
+        if claims.ver != user.token_version {
+            return Err(invalid());
+        }
+
+        Ok(user)
+    }
+
     async fn issue_tokens(&self, user_id: UserId) -> AppResult<SessionTokensResponse> {
         self.moderation.check_api_access(user_id).await?;
         let refresh_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -122,19 +200,15 @@ impl AuthProvider for AuthService {
         let user = self
             .user_repo
             .find_user_by_login(payload.login.try_into()?)
-            .await?
-            .ok_or(AppError::NotFound(
-                "user was not found while logging".to_string(),
-            ))?;
+            .await?;
 
-        let is_valid = user.password_hash.verify(&payload.password);
-
-        if let Ok(is_valid) = is_valid
-            && is_valid
-        {
-        } else {
-            return Err(AppError::Unauthorized("invalid credentials".to_string()));
-        }
+        // Ответ и время проверки одинаковы для неизвестного логина и неверного
+        // пароля, чтобы по ним нельзя было узнать, какие логины существуют.
+        let password_hash = user.as_ref().map_or(&*DUMMY_PASSWORD_HASH, |u| &u.password_hash);
+        let is_valid = password_hash.verify(&payload.password).unwrap_or(false);
+        let user = user
+            .filter(|_| is_valid)
+            .ok_or(AppError::Unauthorized("invalid credentials".to_string()))?;
 
         self.moderation.check_api_access(user.id).await?;
 
@@ -142,7 +216,7 @@ impl AuthProvider for AuthService {
 
         if res {
             return Ok(LoginOutcome::TotpRequired(TotpRequiredResponse {
-                user_id: user.id.into(), // Можно ли раскрыть uuid пользователя? Или сделать типа PubUserId?
+                totp_ticket: self.issue_totp_ticket(&user)?,
             }));
         }
 
@@ -154,20 +228,31 @@ impl AuthProvider for AuthService {
         payload: TotpLoginRequest,
         totp_service: &TotpService,
     ) -> AppResult<SessionTokensResponse> {
-        let user_id = UserId(payload.user_id);
+        let user_id = self.authenticate_totp_ticket(&payload.totp_ticket).await?.id;
 
         self.moderation.check_api_access(user_id).await?;
+
+        // Попытку считаем ДО проверки кода, чтобы параллельные запросы
+        // не проскочили мимо лимита.
+        let attempts = self
+            .totp_attempts
+            .get_with(user_id.into(), async { Arc::new(AtomicU32::new(0)) })
+            .await;
+        if attempts.fetch_add(1, Ordering::Relaxed) >= TOTP_MAX_ATTEMPTS {
+            return Err(AppError::Unauthorized(
+                "too many totp attempts, try again later".to_string(),
+            ));
+        }
 
         if !totp_service.is_enabled(user_id).await?
             || !totp_service
                 .verify_user_code(user_id, payload.totp_code.try_into()?)
                 .await?
         {
-            return Err(AppError::NotFound(format!(
-                "totp user with id {} not found",
-                user_id
-            )));
+            return Err(AppError::Unauthorized("invalid totp code".to_string()));
         }
+
+        self.totp_attempts.invalidate(&Uuid::from(user_id)).await;
 
         self.issue_tokens(user_id).await
     }
@@ -282,6 +367,10 @@ impl AuthProvider for AuthService {
         )
         .map_err(|_| AppError::Unauthorized("invalid access token".to_string()))?
         .claims;
+
+        if claims.purpose.is_some() {
+            return Err(AppError::Unauthorized("invalid access token".to_string()));
+        }
 
         let user_uuid = Uuid::parse_str(&claims.sub)
             .map_err(|_| AppError::Unauthorized("invalid access token".to_string()))?

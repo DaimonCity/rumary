@@ -47,6 +47,8 @@ impl PermissionService {
             cache: Cache::builder()
                 .max_capacity(DEFAULT_CACHE_CAPACITY)
                 .time_to_live(ttl)
+                // без этого `invalidate_entries_if` всегда возвращает ошибку
+                .support_invalidation_closures()
                 .build(),
         }
     }
@@ -121,7 +123,7 @@ impl PermissionService {
     pub async fn invalidate_user(&self, user_id: UserId) {
         self.cache
             .invalidate_entries_if(move |key, _| key.user_id == user_id)
-            .ok();
+            .expect("cache is built with support_invalidation_closures");
     }
 
     /// Сбросить кэш целиком — нужно после изменения прав ГРУППЫ: заранее
@@ -181,6 +183,23 @@ mod tests {
         let perms = PermissionService::new(store);
         assert!(perms.check(user_id, &key("configuration.get"), &ContextSet::empty()).await);
         assert!(!perms.check(user_id, &key("instance.get"), &ContextSet::empty()).await);
+    }
+
+    #[tokio::test]
+    async fn invalidate_user_drops_only_that_users_cache() {
+        let (target, other) = (UserId::from(Uuid::new_v4()), UserId::from(Uuid::new_v4()));
+        let perms = PermissionService::new(InMemoryStore::new());
+        let ctx = ContextSet::empty();
+        for user_id in [target, other] {
+            perms.effective_nodes(user_id, &ctx).await.unwrap();
+        }
+        let cached = |user_id| CacheKey { user_id, context_hash: ctx.cache_key() };
+        assert!(perms.cache.get(&cached(target)).await.is_some());
+
+        perms.invalidate_user(target).await;
+
+        assert!(perms.cache.get(&cached(target)).await.is_none());
+        assert!(perms.cache.get(&cached(other)).await.is_some());
     }
 
     #[tokio::test]

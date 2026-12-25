@@ -29,6 +29,7 @@ pub trait ResourceAclStore: Send + Sync + 'static {
         resource: &ResourceRef,
         user_id: UserId,
         roles: &GroupSnapshot,
+        required: AccessMode,
     ) -> PermissionResult<bool>;
 
     async fn is_allowed_with_bypass(
@@ -37,5 +38,6 @@ pub trait ResourceAclStore: Send + Sync + 'static {
         resource: &ResourceRef,
         user_id: UserId,
         roles: &GroupSnapshot,
+        required: AccessMode,
     ) -> PermissionResult<bool>;
 }

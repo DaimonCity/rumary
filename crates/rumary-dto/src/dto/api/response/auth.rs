@@ -24,7 +24,7 @@ pub struct ClaimsV2Response {
 
 #[derive(Debug, Serialize)]
 pub struct TotpRequiredResponse {
-    pub user_id: Uuid,
+    pub totp_ticket: String,
 }
 #[derive(Debug, Clone)]
 pub struct SessionTokensResponse {
