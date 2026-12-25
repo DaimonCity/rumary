@@ -1,11 +1,11 @@
 import {createContext, useContext} from 'react';
 
-export type Locale = 'ru' | 'en';
+export type Locale = 'ru_RU' | 'en_US';
 
 type Dictionary = Record<string, string>;
 
 const dictionaries: Record<Locale, Dictionary> = {
-    ru: {
+    ru_RU: {
         overview: 'Обзор',
         instances: 'Инстансы',
         configurations: 'Конфигурации',
@@ -178,7 +178,7 @@ const dictionaries: Record<Locale, Dictionary> = {
         authorizationRequired: 'Необходима авторизация',
         requestFailed: 'Ошибка запроса'
     },
-    en: {
+    en_US: {
         overview: 'Overview',
         instances: 'Instances',
         configurations: 'Configurations',
@@ -350,25 +350,25 @@ const dictionaries: Record<Locale, Dictionary> = {
         sessionExpired: 'Session expired',
         authorizationRequired: 'Authorization required',
         requestFailed: 'Request failed'
-    }
+    },
 };
 export const I18nContext = createContext<{
     locale: Locale;
     setLocale: (locale: Locale) => void;
     t: (value: string) => string
 }>({
-    locale: 'ru', setLocale: () => undefined, t: value => value
+    locale: 'en_US', setLocale: () => undefined, t: value => value
 });
 
 export const useI18n = () => useContext(I18nContext);
 export const translate = (locale: Locale, key: keyof Dictionary) => {
-    const direct = dictionaries[locale][key] ?? dictionaries.en[key];
+    const direct = dictionaries[locale][key] ?? dictionaries.en_US[key];
     if (direct) return direct;
 
     const separator = key.indexOf(':');
     if (separator === -1) return key;
     const baseKey = key.slice(0, separator);
     const detail = key.slice(separator + 1);
-    const base = dictionaries[locale][baseKey] ?? dictionaries.en[baseKey];
+    const base = dictionaries[locale][baseKey] ?? dictionaries.en_US[baseKey];
     return base ? `${base}: ${detail}` : key;
 };
