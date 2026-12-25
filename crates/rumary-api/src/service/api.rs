@@ -51,6 +51,33 @@ use uuid::Uuid;
 
 const REFRESH_TOKEN_COOKIE: &str = "refresh_token";
 const REFRESH_TOKEN_ID_COOKIE: &str = "refresh_token_id";
+const UI_PERMISSION_KEYS: &[&str] = &[
+    "*",
+    "instance.list",
+    "instance.create",
+    "instance.update",
+    "instance.delete",
+    "instance.configurations.list",
+    "configuration.get",
+    "configuration.create",
+    "configuration.update",
+    "configuration.delete",
+    "configuration.download",
+    "user.ban",
+    "user.ban.permanent",
+    "user.unban",
+    "settings.instance_path.update",
+    "settings.instance_path.delete",
+    "group.list",
+    "group.get",
+    "group.create",
+    "group.delete",
+    "group.weight.update",
+    "group.permissions.update",
+    "group.parents.update",
+    "group.members.create",
+    "group.members.delete",
+];
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -297,33 +324,12 @@ async fn user_get_me(
     user_get(Path(*auth_user.id), State(state), auth_user).await
 }
 
-const UI_PERMISSION_KEYS: &[&str] = &[
-    "*",
-    "instance.list",
-    "instance.create",
-    "instance.update",
-    "instance.delete",
-    "instance.configurations.list",
-    "configuration.get",
-    "configuration.create",
-    "configuration.update",
-    "configuration.delete",
-    "configuration.download",
-    "user.ban",
-    "user.ban.permanent",
-    "user.unban",
-    "settings.instance_path.update",
-    "settings.instance_path.delete",
-    "group.list",
-    "group.get",
-    "group.create",
-    "group.delete",
-    "group.weight.update",
-    "group.permissions.update",
-    "group.parents.update",
-    "group.members.create",
-    "group.members.delete",
-];
+async fn user_update_me(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthenticatedUser,
+) -> AppResult<http::status::StatusCode> {
+    todo!()
+}
 
 async fn user_capabilities(
     State(state): State<Arc<AppState>>,
@@ -479,7 +485,6 @@ async fn delete_me(
             &ContextSet::empty(),
         )
         .await?;
-
 
     let is_valid = user.password_hash.verify(&payload.password)?;
     if !is_valid {

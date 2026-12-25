@@ -7,6 +7,7 @@ use uuid::Uuid;
 pub struct User {
     pub id: UserId,
     pub login: Login,
+    pub locale: String,
     pub nickname: Nickname,
     pub password_hash: PasswordHash,
     pub token_version: i32,
