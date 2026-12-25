@@ -4,7 +4,7 @@ use crate::config::{LauncherConfig, session_path};
 use crate::download::MANIFEST_URL;
 use crate::i18n::Translator;
 use crate::result::AppResult;
-use crate::ui::AppWindow;
+use crate::ui::{AppWindow, LaunchError};
 use crate::{ui, util};
 use reqwest::IntoUrl;
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
@@ -34,8 +34,8 @@ pub struct AppChannels {
     ),
     pub builds: (mpsc::Sender<BuildEvent>, mpsc::Receiver<BuildEvent>),
     pub launch: (
-        mpsc::Sender<Result<MinecraftLaunchArgs, String>>,
-        mpsc::Receiver<Result<MinecraftLaunchArgs, String>>,
+        mpsc::Sender<Result<MinecraftLaunchArgs, LaunchError>>,
+        mpsc::Receiver<Result<MinecraftLaunchArgs, LaunchError>>,
     ),
     pub minecraft: (mpsc::Sender<VersionJson>, mpsc::Receiver<VersionJson>),
     pub status: (mpsc::Sender<String>, mpsc::Receiver<String>),

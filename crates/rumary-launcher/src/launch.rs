@@ -1,6 +1,7 @@
 //! Сборка classpath и аргументов игры. Здесь нет ни сети, ни диска.
 
 use crate::loader::LoaderProfile;
+use crate::player::Player;
 use crate::util;
 use rumary_dto::domain::api::value_object::file::BuildPath;
 use rumary_dto::domain::launcher::MinecraftLaunchArgs;
@@ -20,6 +21,9 @@ const BOOTSTRAP_MAIN_CLASS: &str = "net.daimon.bootstrap.Main";
 const BOOTSTRAP_REQUIRES: &str = "org.slf4j:slf4j-api";
 const VANILLA_MAIN_CLASS: &str = "net.minecraft.client.main.Main";
 const CLIENT_JAR_STEM: &str = "client";
+/// Игра требует токен Mojang, а его у нас нет. Токен API сюда передавать нельзя:
+/// командную строку видят другие программы, а моды могут его прочитать.
+const NO_MOJANG_TOKEN: &str = "0";
 
 /// Библиотека, которую осталось скачать и добавить в classpath.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +105,7 @@ pub fn build(
     version: &VersionJson,
     loader: Option<&LoaderProfile>,
     paths: &LaunchPaths,
+    player: &Player,
     os: OsType,
 ) -> Result<MinecraftLaunchArgs, String> {
     let game_libraries_dir = util::get_libraries_path(&paths.root, &version.id);
@@ -165,9 +170,9 @@ pub fn build(
     );
 
     let mut game_args: Vec<String> = [
-        ("username", "Daimon".to_string()),
-        ("uuid", "00000000-0000-0000-0000-000000000000".to_string()),
-        ("accessToken", "1234567890abcdef".to_string()),
+        ("username", player.name.clone()),
+        ("uuid", player.uuid.to_string()),
+        ("accessToken", NO_MOJANG_TOKEN.to_string()),
         ("gameDir", text(&paths.game_dir)),
         ("versionType", "release".to_string()),
         ("version", version.id.clone()),

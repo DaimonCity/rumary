@@ -36,6 +36,7 @@
   "downloading_files": "Downloading files:",
   "build_ready": "Build is ready. Files updated: {updated}, removed: {removed}.",
   "loader_unsupported": "Unknown build loader: {loader}.",
+  "invalid_player_name": "Name \"{name}\" is not allowed: use 3 to 16 Latin letters, digits or _.",
   "wait_for_sync": "Wait until the build is updated",
   "server_error": "Server error",
   "network_error": "Cannot reach the server",

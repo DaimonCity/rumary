@@ -6,6 +6,7 @@ pub mod download;
 mod i18n;
 pub mod launch;
 pub mod loader;
+mod player;
 pub mod result;
 pub mod sync;
 #[cfg(test)]
