@@ -15,7 +15,8 @@ macro_rules! stored_file_columns {
     () => {
         "s.sha256, s.sha1, s.size, s.name, s.created_at, \
          (SELECT count(*) FROM instance_files u WHERE u.sha256 = s.sha256) \
-         + (SELECT count(*) FROM configuration_files u WHERE u.sha256 = s.sha256) AS usage_count"
+         + (SELECT count(*) FROM configuration_files u WHERE u.sha256 = s.sha256) \
+         + (SELECT count(*) FROM launcher_releases u WHERE u.sha256 = s.sha256) AS usage_count"
     };
 }
 
@@ -145,7 +146,7 @@ impl StorageRepository for PostgresRepo {
             .await
             .map_err(|err| match &err {
                 sqlx::Error::Database(db_err) if db_err.is_foreign_key_violation() => {
-                    AppError::Conflict("file is used in builds".to_string())
+                    AppError::Conflict("file is in use".to_string())
                 }
                 _ => AppError::Database(err),
             })?;

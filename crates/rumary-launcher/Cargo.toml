@@ -9,12 +9,14 @@ bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
+semver.workspace = true
 reqwest-retry.workspace = true
 reqwest-middleware.workspace = true
 tokio.workspace = true
 pretty_env_logger.workspace = true
 uuid.workspace = true
 
+aws-lc-rs = "1"
 confy = "2.0.0"
 hex = "0.4.3"
 rust-embed = "8"
@@ -26,6 +28,7 @@ rumary-dto = { path = "../rumary-dto", features = ["domain_launcher", "domain_ap
 
 [dev-dependencies]
 axum.workspace = true
+chrono.workspace = true
 tempfile = "3"
 
 [build-dependencies]

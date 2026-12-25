@@ -6,6 +6,13 @@ type Dictionary = Record<string, string>;
 
 const dictionaries: Record<Locale, Dictionary> = {
     ru_RU: {
+        launcherSubtitle: 'Установленные лаунчеры обновляются сами',
+        downloadLauncher: 'Скачать лаунчер',
+        allReleases: 'Все выпуски',
+        noReleasesYet: 'Лаунчер ещё не опубликован',
+        deleteReleaseConfirm: 'Удалить выпуск? Файл останется в хранилище, а уже обновлённые лаунчеры не откатятся.',
+        system: 'Система',
+        released: 'Выпущен',
         storage: 'Файлы',
         storageSubtitle: 'Общее хранилище: одинаковые файлы хранятся один раз',
         scanImport: 'Сканировать import',
@@ -21,7 +28,7 @@ const dictionaries: Record<Locale, Dictionary> = {
         size: 'Размер',
         usedIn: 'Используется в списках',
         notUsed: 'не используется',
-        fileInUse: 'Файл используется в сборках',
+        fileInUse: 'Файл используется',
         nothingFound: 'Ничего не найдено',
         noFilesYet: 'В хранилище пока нет файлов',
         buildContents: 'Состав файлов',
@@ -216,6 +223,13 @@ const dictionaries: Record<Locale, Dictionary> = {
         requestFailed: 'Ошибка запроса'
     },
     en_US: {
+        launcherSubtitle: 'Installed launchers update themselves',
+        downloadLauncher: 'Download the launcher',
+        allReleases: 'All releases',
+        noReleasesYet: 'The launcher is not published yet',
+        deleteReleaseConfirm: 'Delete the release? The file stays in storage, and updated launchers will not roll back.',
+        system: 'System',
+        released: 'Released',
         storage: 'Files',
         storageSubtitle: 'Shared storage: identical files are kept once',
         scanImport: 'Scan import',
@@ -231,7 +245,7 @@ const dictionaries: Record<Locale, Dictionary> = {
         size: 'Size',
         usedIn: 'Used in lists',
         notUsed: 'not used',
-        fileInUse: 'The file is used in builds',
+        fileInUse: 'The file is in use',
         nothingFound: 'Nothing found',
         noFilesYet: 'No files in storage yet',
         buildContents: 'File list',

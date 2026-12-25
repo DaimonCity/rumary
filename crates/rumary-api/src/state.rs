@@ -2,6 +2,7 @@ use crate::error::AppError;
 use crate::service::configurations::ConfigurationService;
 use crate::service::file::FileService;
 use crate::service::instances::InstanceService;
+use crate::service::launcher::LauncherService;
 use crate::service::settings::SettingsService;
 use crate::service::totp::TotpService;
 use crate::service::permissions::{ResourceTypes, SharedPermissions};
@@ -19,6 +20,7 @@ pub struct AppState {
     pub instance: Arc<InstanceService>,
     pub totp: Arc<TotpService>,
     pub file: Arc<FileService>,
+    pub launcher: Arc<LauncherService>,
     pub settings: Arc<SettingsService>,
     /// Проверка прав: RBAC + resource-level ACL + ранг.
     pub perms: SharedPermissions,

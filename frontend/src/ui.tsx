@@ -2,6 +2,9 @@ import React from 'react';
 import {FolderOpen, X} from 'lucide-react';
 import {useI18n} from './i18n';
 
+export const formatSize = (bytes: number) => bytes < 1024 ? `${bytes} B` : bytes < 1024 ** 2
+    ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+
 export function ErrorAlert({message, onClose}: { message: string; onClose: () => void }) {
     const {t} = useI18n();
     return <div className="alert error dismissible" role="alert">

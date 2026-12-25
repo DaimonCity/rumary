@@ -9,3 +9,6 @@
 /frontend/*.tsbuildinfo
 /server
 /dev.log
+
+# закрытый ключ обновлений лаунчера
+/update-key*.txt

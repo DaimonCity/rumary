@@ -4,12 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-chrono.workspace = true
-reqwest.workspace = true
+aws-lc-rs = "1"
+hex = "0.4.3"
+reqwest = { workspace = true, features = ["query"] }
+rumary-dto = { path = "../rumary-dto", features = ["dto_api", "domain_api"] }
 semver.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
+sha2 = "0.11.0"
 tokio.workspace = true
-url.workspace = true
-uuid.workspace = true

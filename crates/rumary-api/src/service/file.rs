@@ -261,12 +261,23 @@ impl FileService {
             .find_map(|entry| entry.file)
             .ok_or_else(not_found)?;
 
-        let etag = format!("\"{}\"", stored.sha256.as_str());
         // По тому же пути может появиться новая версия мода, поэтому клиент
         // каждый раз сверяет ETag. Доступ зависит от прав: общий кэш запрещён.
+        self.stream(&stored.sha256, stored.size, headers, "private, no-cache").await
+    }
+
+    /// Отдаёт содержимое по хешу. Права проверяет вызывающий код.
+    pub async fn stream(
+        &self,
+        sha256: &FileHash,
+        size: i64,
+        headers: &HeaderMap,
+        cache_control: &'static str,
+    ) -> AppResult<Response<Body>> {
+        let etag = format!("\"{}\"", sha256.as_str());
         let builder = Response::builder()
             .header(header::ETAG, &etag)
-            .header(header::CACHE_CONTROL, "private, no-cache");
+            .header(header::CACHE_CONTROL, cache_control);
 
         if headers
             .get(header::IF_NONE_MATCH)
@@ -276,15 +287,15 @@ impl FileService {
         }
 
         let root = self.root().await?;
-        let file = File::open(object_path(&root, &stored.sha256))
+        let file = File::open(object_path(&root, sha256))
             .await
             .map_err(|err| {
-                AppError::Internal(format!("file {} is unavailable: {err}", stored.sha256.as_str()))
+                AppError::Internal(format!("file {} is unavailable: {err}", sha256.as_str()))
             })?;
         Ok(builder
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/octet-stream")
-            .header(header::CONTENT_LENGTH, stored.size)
+            .header(header::CONTENT_LENGTH, size)
             .body(Body::from_stream(ReaderStream::with_capacity(file, CHUNK_SIZE)))?)
     }
 }
