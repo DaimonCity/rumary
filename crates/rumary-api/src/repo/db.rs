@@ -216,7 +216,7 @@ impl UserRepository for PostgresRepo {
 
     async fn find_user_by_login(&self, login: Login) -> AppResult<Option<User>> {
         let row: Option<UserRow> = sqlx::query_as(
-            "SELECT user_id, login, nickname, password_hash, token_version, is_public, locale2 FROM users WHERE login = $1",
+            "SELECT user_id, login, nickname, password_hash, token_version, is_public, locale FROM users WHERE login = $1",
         )
         .bind(login.as_str())
         .fetch_optional(&self.pool)
