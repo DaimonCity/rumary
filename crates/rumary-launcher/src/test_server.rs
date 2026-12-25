@@ -5,6 +5,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{AppendHeaders, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use rumary_dto::dto::api::launcher::LauncherReleaseResponse;
 use rumary_dto::dto::api::request::{LoginRequest, TotpLoginRequest};
 use serde_json::json;
 use std::collections::HashMap;
@@ -28,6 +29,8 @@ pub struct ServerState {
     pub refreshes: usize,
     pub access_expired: bool,
     pub refresh_status: Option<StatusCode>,
+    pub releases: Vec<LauncherReleaseResponse>,
+    /// Для выпусков лаунчера ключ — `<платформа>/<версия>`.
     pub files: HashMap<String, Vec<u8>>,
     pub downloads: Vec<String>,
 }
@@ -43,6 +46,8 @@ pub async fn start() -> (String, Shared) {
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/users/me", get(profile))
         .route("/api/v1/instances", get(instances))
+        .route("/api/v1/launcher/releases", get(releases))
+        .route("/api/v1/launcher/releases/{*path}", get(release_file))
         .route("/files/{*path}", get(download))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -134,6 +139,17 @@ async fn instances(State(state): State<Shared>, headers: HeaderMap) -> Response 
         Json(json!([])).into_response()
     } else {
         error(StatusCode::UNAUTHORIZED, "invalid access token")
+    }
+}
+
+async fn releases(State(state): State<Shared>) -> Response {
+    Json(&state.lock().unwrap().releases).into_response()
+}
+
+async fn release_file(State(state): State<Shared>, Path(path): Path<String>) -> Response {
+    match state.lock().unwrap().files.get(&path) {
+        Some(content) => content.clone().into_response(),
+        None => error(StatusCode::NOT_FOUND, "launcher release"),
     }
 }
 

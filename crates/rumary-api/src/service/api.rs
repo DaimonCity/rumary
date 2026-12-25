@@ -27,6 +27,7 @@ use rumary_dto::domain::perms::value_object::node::PermissionKey;
 use rumary_dto::domain::perms::value_object::resource::ResourceType;
 use rumary_dto::domain::perms::value_object::user::UserId as PermsUserId;
 use rumary_dto::domain::perms::{ContextSet, GroupListQuery, NodeValue};
+use rumary_dto::dto::api::launcher::{LauncherReleaseResponse, PublishLauncherQuery};
 use rumary_dto::dto::api::request::NewGroupRequest;
 use rumary_dto::dto::api::request::share_target::ShareTargetRequest;
 use rumary_dto::dto::api::request::totp::TotpCodeRequest;
@@ -71,6 +72,8 @@ const UI_PERMISSION_KEYS: &[&str] = &[
     "file.list",
     "file.create",
     "file.delete",
+    "launcher.create",
+    "launcher.delete",
     "user.ban",
     "user.ban.permanent",
     "user.unban",
@@ -116,6 +119,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/download/{config_id}/{*filepath}",
             get(download_file_handler),
+        )
+        .route("/api/v1/launcher/releases", get(list_launcher_releases))
+        .route(
+            "/api/v1/launcher/releases/{platform}/{version}",
+            get(download_launcher)
+                .post(publish_launcher)
+                .delete(delete_launcher_release),
         )
         .route("/api/v1/files", get(list_files).post(upload_file))
         .route("/api/v1/files/import", post(import_files))
@@ -925,6 +935,62 @@ async fn download_file_handler(
         .await?;
 
     state.file.stream_file(config_id, filepath, &headers).await
+}
+
+///////////////////
+// LAUNCHER
+///////////////////
+
+async fn require_launcher_action(
+    state: &AppState,
+    user: &AuthenticatedUser,
+    action: ResourceAction,
+) -> AppResult<()> {
+    let resource = ResourceType::try_from("launcher")?;
+    state.perms.require_action(user.id.into(), &resource, action, &ContextSet::empty()).await
+}
+
+/// Без входа: лаунчер скачивают и обновляют до входа в аккаунт.
+async fn list_launcher_releases(
+    State(state): State<Arc<AppState>>,
+) -> AppResult<Json<Vec<LauncherReleaseResponse>>> {
+    Ok(Json(state.launcher.list().await?))
+}
+
+/// Без входа, как и список.
+async fn download_launcher(
+    Path((platform, version)): Path<(String, String)>,
+    headers: http::HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> AppResult<http::Response<Body>> {
+    state.launcher.download(&platform, &version, &headers).await
+}
+
+/// Тело запроса — файл лаунчера. 409, если эта версия уже выпущена с другим файлом.
+///
+/// Ключ Права: launcher.create
+async fn publish_launcher(
+    Path((platform, version)): Path<(String, String)>,
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthenticatedUser,
+    Query(query): Query<PublishLauncherQuery>,
+    body: Body,
+) -> AppResult<Json<LauncherReleaseResponse>> {
+    require_launcher_action(&state, &auth_user, ResourceAction::Create).await?;
+    let content = StreamReader::new(body.into_data_stream().map_err(std::io::Error::other));
+    let release = state.launcher.publish(platform, &version, query, content, auth_user.id).await?;
+    Ok(Json(release))
+}
+
+/// Ключ Права: launcher.delete
+async fn delete_launcher_release(
+    Path((platform, version)): Path<(String, String)>,
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthenticatedUser,
+) -> AppResult<http::StatusCode> {
+    require_launcher_action(&state, &auth_user, ResourceAction::Delete).await?;
+    state.launcher.delete(&platform, &version).await?;
+    Ok(http::StatusCode::NO_CONTENT)
 }
 
 ///////////////////
@@ -2013,9 +2079,14 @@ mod tests {
             let root = std::env::temp_dir().join(format!("rumary-files-{}", Uuid::new_v4()));
             std::fs::create_dir_all(&root).unwrap();
             let mut state = (*state).clone();
+            let repo = Arc::new(crate::repo::db::PostgresRepo::from_pool(pool));
             state.file = Arc::new(crate::service::file::FileService::new(
-                Arc::new(crate::repo::db::PostgresRepo::from_pool(pool)),
+                repo.clone(),
                 Arc::new(FixedDir(root.clone())),
+            ));
+            state.launcher = Arc::new(crate::service::launcher::LauncherService::new(
+                repo,
+                state.file.clone(),
             ));
             let state = Arc::new(state);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2093,6 +2164,55 @@ mod tests {
             let ids = ["low", "high"].map(|name| find(&configs, name)).to_vec();
             (instance, ids)
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn launcher_releases_are_public_but_published_by_admins() {
+        use sha2::{Digest, Sha256};
+        let server = Server::start().await;
+        let (admin, player) = (server.token("admin").await, server.token("user").await);
+        // Имя платформы случайное: база общая с другими тестами.
+        let os = format!("os{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let platform = format!("{os}-x86_64");
+        let path = |version: &str| format!("/api/v1/launcher/releases/{platform}/{version}");
+        let publish = async |version: &str, content: &str, token: &str, name: &str, hash: Option<String>| {
+            let hash = hash.unwrap_or_else(|| hex::encode(Sha256::digest(content)));
+            let signature = "ab".repeat(64);
+            let query = format!("file_name={name}&sha256={hash}&signature={signature}");
+            let request = server.request("POST", &format!("{}?{query}", path(version)), token);
+            request.body(content.to_string()).send().await.unwrap().status().as_u16()
+        };
+        let salt = Uuid::new_v4().to_string();
+        let (old, new) = (format!("old {salt}"), format!("new {salt}"));
+
+        assert_eq!(publish("1.9.0", &old, &player, "l.exe", None).await, 403);
+        assert_eq!(publish("1.9.0", &old, &admin, "l.exe", Some("0".repeat(64))).await, 400);
+        assert_eq!(publish("1.9", &old, &admin, "l.exe", None).await, 400);
+        assert_eq!(publish("1.9.0", &old, &admin, "a%22b.exe", None).await, 400);
+        assert_eq!(publish("1.9.0", &old, &admin, "l.exe", None).await, 200);
+        assert_eq!(publish("1.10.0", &new, &admin, "l.exe", None).await, 200);
+        // повтор с тем же файлом не ошибка, с другим — конфликт
+        assert_eq!(publish("1.10.0", &new, &admin, "l.exe", None).await, 200);
+        assert_eq!(publish("1.10.0", &old, &admin, "l.exe", None).await, 409);
+
+        // без входа; 1.10 новее 1.9
+        let list = server.http.get(format!("{}/api/v1/launcher/releases", server.url));
+        let list: Vec<LauncherReleaseResponse> = list.send().await.unwrap().json().await.unwrap();
+        let own: Vec<_> = list.iter().filter(|release| release.platform == platform).collect();
+        let versions: Vec<_> = own.iter().map(|release| release.version.as_str()).collect();
+        assert_eq!(versions, ["1.10.0", "1.9.0"]);
+        let file = server.http.get(format!("{}{}", server.url, own[0].url)).send().await.unwrap();
+        assert_eq!(file.headers()["content-disposition"], "attachment; filename=\"l.exe\"");
+        assert_eq!(file.text().await.unwrap(), new);
+
+        // файл выпуска нельзя удалить из хранилища, пока есть выпуск
+        let stored = format!("/api/v1/files/{}", own[0].sha256);
+        assert_eq!(server.status("DELETE", &stored, &admin, json!(null)).await, 409);
+        assert_eq!(server.status("DELETE", &path("1.10.0"), &player, json!(null)).await, 403);
+        assert_eq!(server.status("DELETE", &path("1.10.0"), &admin, json!(null)).await, 204);
+        assert_eq!(server.status("GET", &path("1.10.0"), &admin, json!(null)).await, 404);
+        assert_eq!(server.status("DELETE", &stored, &admin, json!(null)).await, 204);
     }
 
     /// Лаунчер передаёт отсюда ник и id в игру, поэтому они нужны и обычному игроку.

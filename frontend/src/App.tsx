@@ -42,6 +42,7 @@ import {
     TotpSetup
 } from './api';
 import {BuildFiles, FilesPage} from './Files';
+import {LauncherDownload, LauncherPage} from './Launcher';
 import {Card, Empty, ErrorAlert, Modal, Title} from './ui';
 import {I18nContext, Locale, translate, useI18n} from './i18n';
 
@@ -100,6 +101,7 @@ const navigation = [
         icon: Settings,
         visible: (p: ReadonlySet<string>) => hasAnyPermission(p, SETTINGS_MANAGEMENT)
     },
+    {label: 'launcher', to: '/launcher', icon: Download, visible: () => true},
     {label: 'account', to: '/account', icon: CircleUserRound, visible: () => true}
 ] as const;
 
@@ -190,6 +192,7 @@ function Auth({onLogin}: { onLogin: () => void }) {
                 setMode(mode === 'login' ? 'register' : 'login');
                 setError('')
             }}>{t(mode === 'login' ? 'noAccountSignUp' : 'haveAccountSignIn')}</button>
+            <LauncherDownload/>
         </div>
     </main>
 }
@@ -1220,7 +1223,8 @@ export default function App() {
                 <ConfigurationDetail permissions={permissions}/>) : path === '/files' ?
             guard(hasPermission(permissions, 'file.list'), <FilesPage
                 canUpload={hasPermission(permissions, 'file.create')}
-                canDelete={hasPermission(permissions, 'file.delete')}/>) : path === '/configurations' ? guard(canManageConfigurations, <Configurations
+                canDelete={hasPermission(permissions, 'file.delete')}/>) : path === '/launcher' ?
+            <LauncherPage canDelete={hasPermission(permissions, 'launcher.delete')}/> : path === '/configurations' ? guard(canManageConfigurations, <Configurations
             permissions={permissions}/>) : path === '/groups' ?
             guard(hasPermission(permissions, 'group.list'), <Groups
                 permissions={permissions}/>) : path === '/moderation' ? guard(canModerate, <Moderation

@@ -38,6 +38,16 @@ export type ImportReport = {
     skipped: string[];
     failed: { path: string; error: string }[]
 };
+export type LauncherRelease = {
+    platform: string;
+    version: string;
+    file_name: string;
+    sha256: string;
+    size: number;
+    signature: string;
+    created_at: string;
+    url: string
+};
 export type GroupSummary = { name: string; weight: number };
 export type Group = GroupSummary & {
     permissions: {

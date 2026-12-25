@@ -2,10 +2,7 @@ import React, {useEffect, useMemo, useState} from 'react';
 import {FolderSync, Plus, Trash2, Undo2, Upload, X} from 'lucide-react';
 import {api, BuildFile, ConfigurationFiles, ImportReport, json, StoredFile} from './api';
 import {useI18n} from './i18n';
-import {Card, Empty, ErrorAlert, Modal, Title} from './ui';
-
-const formatSize = (bytes: number) => bytes < 1024 ? `${bytes} B` : bytes < 1024 ** 2
-    ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+import {Card, Empty, ErrorAlert, formatSize, Modal, Title} from './ui';
 
 const FOLDERS: Record<string, string> = {jar: 'mods', zip: 'resourcepacks'};
 

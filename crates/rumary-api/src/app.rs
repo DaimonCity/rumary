@@ -3,12 +3,13 @@ use crate::error::{AppError, AppResult};
 use crate::repo::db::PostgresRepo;
 use crate::repo::repository::{
     ConfigurationRepository, InstanceRepository, SessionRepository, SettingsRepository,
-    StorageRepository, TotpRepository, UserRepository, ModerationRepository,
+    LauncherReleaseRepository, StorageRepository, TotpRepository, UserRepository, ModerationRepository,
 };
 use crate::service::api;
 use crate::service::auth::AuthService;
 use crate::service::configurations::ConfigurationService;
 use crate::service::file::FileService;
+use crate::service::launcher::LauncherService;
 use crate::service::group_read::GroupsReadFacade;
 use crate::service::instances::InstanceService;
 use crate::service::moderation::ModerationService;
@@ -51,6 +52,7 @@ pub struct Repositories {
     perms_admin_repo: Arc<dyn PermissionAdmin>,
     group_dir_repo: Arc<dyn GroupDirectory>,
     moderation_repo: Arc<dyn ModerationRepository<Error = AppError>>,
+    launcher_repo: Arc<dyn LauncherReleaseRepository<Error = AppError>>,
     storage_repo: Arc<dyn StorageRepository<Error = AppError>>,
 }
 
@@ -67,6 +69,7 @@ impl Repositories {
         let perms_admin_repo: Arc<dyn PermissionAdmin> = repo.clone();
         let group_dir_repo: Arc<dyn GroupDirectory> = repo.clone();
         let moderation_repo: Arc<dyn ModerationRepository<Error = AppError>> = repo.clone();
+        let launcher_repo: Arc<dyn LauncherReleaseRepository<Error = AppError>> = repo.clone();
         let storage_repo: Arc<dyn StorageRepository<Error = AppError>> = repo.clone();
 
         Self {
@@ -81,6 +84,7 @@ impl Repositories {
             perms_admin_repo,
             group_dir_repo,
             moderation_repo,
+            launcher_repo,
             storage_repo,
         }
     }
@@ -148,6 +152,8 @@ impl Application {
             repositories.settings_repo.clone(),
         ));
 
+        let launcher = Arc::new(LauncherService::new(repositories.launcher_repo, file.clone()));
+
         let settings = Arc::new(SettingsService::new(repositories.settings_repo));
 
         let config_service = Arc::new(ConfigurationService::new(repositories.configuration_repo));
@@ -177,6 +183,7 @@ impl Application {
             config: config_service,
             instance: instance_service,
             file,
+            launcher,
             totp,
             settings,
             perms,

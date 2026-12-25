@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use rumary_dto::domain::api::{
     Configuration, Instance, NewConfiguration, NewInstance, UpdateConfiguration, UpdateInstance,
 };
@@ -169,4 +170,32 @@ pub trait StorageRepository: Send + Sync {
         id: ConfigurationId,
         path: Option<&BuildPath>,
     ) -> Result<Vec<BuildFile>, Self::Error>;
+}
+
+pub struct NewLauncherRelease {
+    pub platform: String,
+    pub version: semver::Version,
+    pub file_name: String,
+    pub sha256: FileHash,
+    pub signature: String,
+}
+
+#[derive(sqlx::FromRow)]
+pub struct LauncherRelease {
+    pub platform: String,
+    pub version: String,
+    pub file_name: String,
+    pub sha256: String,
+    pub size: i64,
+    pub signature: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[async_trait]
+pub trait LauncherReleaseRepository: Send + Sync {
+    type Error;
+    /// Повтор с тем же файлом допустим, с другим — `Conflict`.
+    async fn save_release(&self, release: NewLauncherRelease) -> Result<(), Self::Error>;
+    async fn list_releases(&self) -> Result<Vec<LauncherRelease>, Self::Error>;
+    async fn delete_release(&self, platform: &str, version: &str) -> Result<(), Self::Error>;
 }
