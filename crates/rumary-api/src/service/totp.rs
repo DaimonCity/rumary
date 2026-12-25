@@ -55,7 +55,8 @@ impl TotpService {
             Ok(())
         } else {
             self.repo.delete_totp_user(user_id).await?;
-            Err(AppError::Unauthorized("invalid totp code".to_string()))
+            // не 401: сессия действительна, клиент не должен обновлять её и повторять запрос
+            Err(AppError::Forbidden("invalid totp code".to_string()))
         }
     }
 

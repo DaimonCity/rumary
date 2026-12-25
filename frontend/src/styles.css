@@ -458,19 +458,7 @@ nav a.active {
     background: #edf0ee
 }
 
-.meter {
-    height: 4px;
-    background: #edf1ef;
-    margin: 3px 20px 10px
-}
-
-.meter span {
-    display: block;
-    height: 100%;
-    background: #49a879
-}
-
-.system-state + .meter + small {
+.system-state + small {
     display: block;
     padding: 0 20px 20px
 }
