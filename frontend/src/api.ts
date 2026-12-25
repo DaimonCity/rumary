@@ -1,4 +1,4 @@
-export type Profile = { login: string; nickname: string; has_totp: boolean };
+export type Profile = { id: string; login: string; nickname: string; has_totp: boolean };
 export type TotpSetup = { otp_auth_url: string };
 export type Capabilities = { permissions: string[] };
 export type Instance = {
