@@ -19,7 +19,24 @@ export type Configuration = {
     instance_id: string;
     hard_dirs: string[];
     soft_dirs: string[];
-    files: Record<string, { sha1?: string; url?: string; _type?: string }>
+    files: Record<string, { sha1: string; sha256: string; size: number; type: 'required' | 'optional'; url: string }>
+};
+export type StoredFile = {
+    sha256: string;
+    sha1: string;
+    size: number;
+    name: string;
+    created_at: string;
+    usage_count: number
+};
+// file === null: конфигурация исключает общий файл
+export type BuildFile = { path: string; required: boolean; file: StoredFile | null };
+export type ConfigurationFiles = { shared: BuildFile[]; overrides: BuildFile[] };
+export type ImportReport = {
+    added: string[];
+    duplicates: string[];
+    skipped: string[];
+    failed: { path: string; error: string }[]
 };
 export type GroupSummary = { name: string; weight: number };
 export type Group = GroupSummary & {

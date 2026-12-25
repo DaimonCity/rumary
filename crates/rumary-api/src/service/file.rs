@@ -1,202 +1,330 @@
 use crate::error::{AppError, AppResult};
-use crate::repo::repository::{ConfigurationRepository, InstanceRepository, SettingsRepository};
-use crate::services::FileResolver;
-use async_trait::async_trait;
+use crate::repo::repository::{SettingsRepository, StorageRepository};
 use axum::{
     body::Body,
     http::{HeaderMap, Response},
 };
 use http::{StatusCode, header};
 use rumary_dto::domain::api::value_object::configuration::ConfigurationId;
-use rumary_dto::impl_new;
-use std::path::{Component, Path, PathBuf};
+use rumary_dto::domain::api::value_object::file::{BuildPath, FileHash};
+use rumary_dto::domain::api::value_object::instance::InstanceId;
+use rumary_dto::domain::api::value_object::user::UserId;
+use rumary_dto::domain::api::{BuildFile, NewStoredFile, SetBuildFile, StoredFile};
+use rumary_dto::dto::api::response::{ImportFailure, ImportFilesResponse};
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::fs::File;
+use std::time::{Duration, SystemTime};
+use tokio::fs::{self, File};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
+use uuid::Uuid;
 
+const OBJECTS_DIR: &str = "objects";
+const IMPORT_DIR: &str = "import";
+const TEMP_DIR: &str = "tmp";
+const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024;
+const CHUNK_SIZE: usize = 64 * 1024;
+/// Файл, который менялся позже, могли ещё не докопировать в `import/`.
+const IMPORT_SETTLE_TIME: Duration = Duration::from_secs(10);
+
+/// Общее хранилище: содержимое лежит один раз в `objects/`, а состав сборок
+/// хранит БД.
 pub struct FileService {
-    resolver: Arc<dyn FileResolver>,
+    storage_repo: Arc<dyn StorageRepository<Error = AppError>>,
+    settings_repo: Arc<dyn SettingsRepository<Error = AppError>>,
+    /// Файл на диске и запись в БД меняются вместе, иначе удаление могло бы
+    /// стереть содержимое, которое в этот момент загружают заново.
+    commit_lock: Mutex<()>,
+    import_lock: Mutex<()>,
+}
+
+/// Временный файл: удаляется при ошибке и при обрыве загрузки клиентом.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 impl FileService {
-    pub fn new(resolver: Arc<dyn FileResolver>) -> Self {
-        Self { resolver }
+    pub fn new(
+        storage_repo: Arc<dyn StorageRepository<Error = AppError>>,
+        settings_repo: Arc<dyn SettingsRepository<Error = AppError>>,
+    ) -> Self {
+        Self {
+            storage_repo,
+            settings_repo,
+            commit_lock: Mutex::new(()),
+            import_lock: Mutex::new(()),
+        }
+    }
+
+    async fn root(&self) -> AppResult<PathBuf> {
+        match self.settings_repo.get_instances_dir_path().await {
+            Err(AppError::NotFound(_)) => Err(AppError::Conflict(
+                "storage directory is not set, choose it in settings".to_string(),
+            )),
+            result => result,
+        }
+    }
+
+    /// Сохраняет содержимое и возвращает файл и признак, что он новый.
+    pub async fn store(
+        &self,
+        name: BuildPath,
+        content: impl AsyncRead + Unpin + Send,
+        author: UserId,
+    ) -> AppResult<(StoredFile, bool)> {
+        let root = self.root().await?;
+        self.store_in(&root, name, content, author).await
+    }
+
+    async fn store_in(
+        &self,
+        root: &Path,
+        name: BuildPath,
+        mut content: impl AsyncRead + Unpin + Send,
+        author: UserId,
+    ) -> AppResult<(StoredFile, bool)> {
+        let temp_dir = root.join(TEMP_DIR);
+        fs::create_dir_all(&temp_dir).await?;
+        let temp = TempFile(temp_dir.join(Uuid::new_v4().to_string()));
+        let mut file = File::create_new(&temp.0).await?;
+
+        let (mut sha256, mut sha1) = (Sha256::new(), Sha1::new());
+        let mut size = 0u64;
+        let mut buffer = vec![0; CHUNK_SIZE];
+        loop {
+            let read = content.read(&mut buffer).await?;
+            if read == 0 {
+                break;
+            }
+            size += read as u64;
+            if size > MAX_FILE_SIZE {
+                return Err(AppError::Validation(format!(
+                    "file is larger than {} MiB",
+                    MAX_FILE_SIZE / 1024 / 1024
+                )));
+            }
+            sha256.update(&buffer[..read]);
+            sha1.update(&buffer[..read]);
+            file.write_all(&buffer[..read]).await?;
+        }
+        file.sync_all().await?;
+        drop(file);
+
+        let hash = FileHash::try_from(hex::encode(sha256.finalize()))?;
+        let object = object_path(root, &hash);
+        if let Some(parent) = object.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+
+        let _guard = self.commit_lock.lock().await;
+        // Сначала диск, потом БД: запись никогда не указывает на пустое место.
+        // Если содержимое уже есть, rename заменит его таким же.
+        fs::rename(&temp.0, &object).await?;
+        let is_new = self
+            .storage_repo
+            .save_file(
+                NewStoredFile {
+                    sha256: hash.clone(),
+                    sha1: hex::encode(sha1.finalize()),
+                    size: size as i64,
+                    name,
+                },
+                author,
+            )
+            .await?;
+        Ok((self.storage_repo.get_file(&hash).await?, is_new))
+    }
+
+    /// Переносит в хранилище всё, что скопировали в `import/`.
+    pub async fn import(&self, author: UserId) -> AppResult<ImportFilesResponse> {
+        let _guard = self.import_lock.lock().await;
+        let root = self.root().await?;
+        let import_dir = root.join(IMPORT_DIR);
+        fs::create_dir_all(&import_dir).await?;
+
+        let mut report = ImportFilesResponse::default();
+        for path in list_regular_files(&import_dir).await? {
+            let name = path
+                .strip_prefix(&import_dir)
+                .unwrap_or(&path)
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            match self.import_file(&root, &path, &name, author).await {
+                Ok(Some(true)) => report.added.push(name),
+                Ok(Some(false)) => report.duplicates.push(name),
+                Ok(None) => report.skipped.push(name),
+                Err(err) => report.failed.push(ImportFailure { path: name, error: err.to_string() }),
+            }
+        }
+        Ok(report)
+    }
+
+    /// `None` — файл ещё копируется.
+    async fn import_file(
+        &self,
+        root: &Path,
+        path: &Path,
+        name: &str,
+        author: UserId,
+    ) -> AppResult<Option<bool>> {
+        let name = BuildPath::try_from(name.to_string())?;
+        let before = file_state(path).await?;
+        if before.1.elapsed().is_ok_and(|age| age < IMPORT_SETTLE_TIME) {
+            return Ok(None);
+        }
+        let (_, is_new) = self.store_in(root, name, File::open(path).await?, author).await?;
+        // Исходник изменился во время чтения: оставляем его до следующего раза.
+        if file_state(path).await? != before {
+            return Ok(None);
+        }
+        fs::remove_file(path).await?;
+        Ok(Some(is_new))
+    }
+
+    pub async fn list(&self) -> AppResult<Vec<StoredFile>> {
+        self.storage_repo.list_files().await
+    }
+
+    pub async fn delete(&self, hash: &FileHash) -> AppResult<()> {
+        let root = self.root().await?;
+        let _guard = self.commit_lock.lock().await;
+        self.storage_repo.delete_file(hash).await?;
+        match fs::remove_file(object_path(&root, hash)).await {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
+            _ => Ok(()),
+        }
+    }
+
+    pub async fn instance_files(&self, id: InstanceId) -> AppResult<Vec<BuildFile>> {
+        self.storage_repo.list_instance_files(id).await
+    }
+
+    pub async fn set_instance_files(
+        &self,
+        id: InstanceId,
+        files: Vec<SetBuildFile>,
+    ) -> AppResult<()> {
+        self.storage_repo.set_instance_files(id, files).await
+    }
+
+    pub async fn remove_instance_file(&self, id: InstanceId, path: &BuildPath) -> AppResult<()> {
+        self.storage_repo.remove_instance_file(id, path).await
+    }
+
+    pub async fn configuration_overrides(&self, id: ConfigurationId) -> AppResult<Vec<BuildFile>> {
+        self.storage_repo.list_configuration_overrides(id).await
+    }
+
+    pub async fn set_configuration_files(
+        &self,
+        id: ConfigurationId,
+        files: Vec<SetBuildFile>,
+    ) -> AppResult<()> {
+        self.storage_repo.set_configuration_files(id, files).await
+    }
+
+    pub async fn remove_configuration_file(
+        &self,
+        id: ConfigurationId,
+        path: &BuildPath,
+    ) -> AppResult<()> {
+        self.storage_repo.remove_configuration_file(id, path).await
+    }
+
+    /// Итоговый состав конфигурации: общие файлы сборки с её отличиями.
+    pub async fn resolve(&self, id: ConfigurationId) -> AppResult<Vec<BuildFile>> {
+        self.storage_repo.resolve_configuration_files(id, None).await
     }
 
     pub async fn stream_file(
         &self,
         config_id: ConfigurationId,
-        filepath: &Path,
+        path: String,
         headers: &HeaderMap,
-        // access_level: u16,
     ) -> AppResult<Response<Body>> {
-        let handle = self
-            .resolver
-            .resolve_file(config_id, filepath)
-            .await?;
+        let not_found = || AppError::NotFound("File not found".to_string());
+        let path = BuildPath::try_from(path).map_err(|_| not_found())?;
+        let stored = self
+            .storage_repo
+            .resolve_configuration_files(config_id, Some(&path))
+            .await?
+            .into_iter()
+            .find_map(|entry| entry.file)
+            .ok_or_else(not_found)?;
 
-        let (file, len, modified) = match handle {
-            FileHandle::LocalV1(path) => {
-                let meta = tokio::fs::metadata(&path)
-                    .await
-                    .map_err(|_| AppError::NotFound("File not found".into()))?;
-                let file = File::open(path)
-                    .await
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-                (file, meta.len(), meta.modified().ok())
-            }
-        };
+        let etag = format!("\"{}\"", stored.sha256.as_str());
+        // По тому же пути может появиться новая версия мода, поэтому клиент
+        // каждый раз сверяет ETag. Доступ зависит от прав: общий кэш запрещён.
+        let builder = Response::builder()
+            .header(header::ETAG, &etag)
+            .header(header::CACHE_CONTROL, "private, no-cache");
 
-        // 2. Логика ETag (теперь используем `modified` и `len`)
-        let etag = modified.and_then(|m| {
-            m.duration_since(std::time::SystemTime::UNIX_EPOCH)
-                .ok()
-                .map(|d| format!("W/\"{}-{}\"", d.as_secs(), len))
-        });
-
-        // 3. Проверка If-None-Match
-        if let Some(etag_str) = &etag
-            && let Some(if_none_match) = headers.get(header::IF_NONE_MATCH)
-            && if_none_match == etag_str.as_str()
+        if headers
+            .get(header::IF_NONE_MATCH)
+            .is_some_and(|value| value.as_bytes() == etag.as_bytes())
         {
-            return Ok(Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .body(Body::empty())?);
+            return Ok(builder.status(StatusCode::NOT_MODIFIED).body(Body::empty())?);
         }
 
-        // 4. Формирование ответа с заголовками
-        let mut builder = Response::builder()
+        let root = self.root().await?;
+        let file = File::open(object_path(&root, &stored.sha256))
+            .await
+            .map_err(|err| {
+                AppError::Internal(format!("file {} is unavailable: {err}", stored.sha256.as_str()))
+            })?;
+        Ok(builder
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/octet-stream")
-            .header(header::CONTENT_LENGTH, len)
-            .header(header::CACHE_CONTROL, "public, max-age=86400");
+            .header(header::CONTENT_LENGTH, stored.size)
+            .body(Body::from_stream(ReaderStream::with_capacity(file, CHUNK_SIZE)))?)
+    }
+}
 
-        if let Some(etag_str) = etag {
-            builder = builder.header(header::ETAG, etag_str);
+/// Хеш проверен типом, поэтому путь не может выйти за пределы хранилища.
+fn object_path(root: &Path, hash: &FileHash) -> PathBuf {
+    let hash = hash.as_str();
+    root.join(OBJECTS_DIR).join(&hash[..2]).join(hash)
+}
+
+/// Размер и время последнего изменения. SFTP-клиенты сохраняют исходный mtime,
+/// поэтому на Unix учитываем и ctime.
+async fn file_state(path: &Path) -> AppResult<(u64, SystemTime)> {
+    let meta = fs::metadata(path).await?;
+    let modified = meta.modified()?;
+    #[cfg(unix)]
+    let modified = {
+        use std::os::unix::fs::MetadataExt;
+        let changed = Duration::from_secs(meta.ctime().max(0) as u64);
+        modified.max(SystemTime::UNIX_EPOCH + changed)
+    };
+    Ok((meta.len(), modified))
+}
+
+/// Обычные файлы папки со всеми подпапками. Символические ссылки пропускаем:
+/// они могут вести за пределы хранилища.
+async fn list_regular_files(dir: &Path) -> AppResult<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let mut entries = fs::read_dir(dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let kind = entry.file_type().await?;
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if kind.is_file() {
+                files.push(entry.path());
+            }
         }
-
-        Ok(builder.body(Body::from_stream(ReaderStream::new(file)))?)
     }
-}
-
-pub enum FileHandle {
-    LocalV1(PathBuf),
-    // В будущем: S3Object { bucket: String, key: String }
-}
-
-pub struct LocalFileResolver {
-    config_repo: Arc<dyn ConfigurationRepository<Error = AppError>>,
-    instance_repo: Arc<dyn InstanceRepository<Error = AppError>>,
-    settings_repo: Arc<dyn SettingsRepository<Error = AppError>>,
-}
-
-impl_new!(LocalFileResolver,
-    config_repo: Arc<dyn ConfigurationRepository<Error = AppError>>,
-    instance_repo: Arc<dyn InstanceRepository<Error = AppError>>,
-    settings_repo: Arc<dyn SettingsRepository<Error = AppError>>);
-
-#[async_trait]
-impl FileResolver for LocalFileResolver {
-    async fn resolve_file(
-        &self,
-        config_id: ConfigurationId,
-        requested_path: &Path,
-        // access_level: u16,
-    ) -> AppResult<FileHandle> {
-        let config = self.config_repo.get_config(config_id).await?;
-        let root_path = self.settings_repo.get_instances_dir_path().await?;
-
-        let instance = self.instance_repo.get_instance(config.instance_id).await?;
-        let path = resolve_config_file(
-            &root_path,
-            instance.dir_name.as_ref(),
-            config.dir_name.as_ref(),
-            requested_path,
-        )
-        .await?;
-
-        Ok(FileHandle::LocalV1(path))
-    }
-}
-
-/// Путь к файлу конфигурации, который гарантированно лежит в её папке.
-///
-/// Сначала отсекаем `..` и абсолютные пути, затем сравниваем канонические
-/// пути, чтобы наружу не вывела и символическая ссылка внутри папки. На любое
-/// нарушение отвечаем 404: не подсказываем, что лежит на диске.
-async fn resolve_config_file(
-    root: &Path,
-    instance_dir: &Path,
-    config_dir: &Path,
-    requested: &Path,
-) -> AppResult<PathBuf> {
-    let not_found = || AppError::NotFound("File not found".to_string());
-
-    if ![instance_dir, config_dir, requested]
-        .into_iter()
-        .all(is_plain_relative)
-    {
-        return Err(not_found());
-    }
-
-    let base = tokio::fs::canonicalize(root.join(instance_dir).join(config_dir))
-        .await
-        .map_err(|_| not_found())?;
-    let path = tokio::fs::canonicalize(base.join(requested))
-        .await
-        .map_err(|_| not_found())?;
-
-    let is_file = tokio::fs::metadata(&path)
-        .await
-        .map_err(|_| not_found())?
-        .is_file();
-
-    if !is_file || !path.starts_with(&base) {
-        return Err(not_found());
-    }
-
-    Ok(path)
-}
-
-/// Непустой относительный путь только из обычных имён.
-fn is_plain_relative(path: &Path) -> bool {
-    path.components().next().is_some()
-        && path
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn serves_only_files_inside_configuration_dir() {
-        let root = std::env::temp_dir().join(format!("rumary-files-{}", uuid::Uuid::new_v4()));
-        let config = root.join("smp/low");
-        std::fs::create_dir_all(config.join("mods")).unwrap();
-        std::fs::write(config.join("mods/a.jar"), "ok").unwrap();
-        std::fs::write(root.join("secret"), "secret").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(root.join("secret"), config.join("link")).unwrap();
-
-        let resolve = async |instance: &str, dir: &str, file: &str| {
-            resolve_config_file(&root, instance.as_ref(), dir.as_ref(), file.as_ref()).await
-        };
-
-        assert!(resolve("smp", "low", "mods/a.jar").await.is_ok());
-
-        let absolute = root.join("secret");
-        for file in ["../../secret", "mods/../../../secret", absolute.to_str().unwrap(), "link", "mods", ""] {
-            assert!(
-                matches!(resolve("smp", "low", file).await, Err(AppError::NotFound(_))),
-                "{file:?} must be rejected"
-            );
-        }
-        // dir_name из БД тоже не должен выводить наружу
-        assert!(resolve("smp", "..", "low/mods/a.jar").await.is_err());
-        assert!(resolve("..", "low", "secret").await.is_err());
-
-        std::fs::remove_dir_all(&root).unwrap();
-    }
+    files.sort();
+    Ok(files)
 }

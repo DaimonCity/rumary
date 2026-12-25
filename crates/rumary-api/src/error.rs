@@ -7,6 +7,7 @@ use rumary_dto::domain::api::LoaderError;
 use rumary_dto::domain::api::share_target::ShareTargetError;
 use rumary_dto::domain::api::value_object::auth::errors::ExpirationTimeError;
 use rumary_dto::domain::api::value_object::error::ValueObjectError;
+use rumary_dto::domain::api::value_object::file::StoredFileError;
 use rumary_dto::domain::api::value_object::name::{
     DescriptionError, DirectoryNameError, DisplayNameError,
 };
@@ -182,6 +183,12 @@ err_from!(GroupWeightError, AppError, InvalidGroupWeight);
 err_from!(GroupNameError, AppError, InvalidGroupName);
 err_from!(totp_rs::TotpError, AppError, TotpError);
 err_from!(TotpCodeError, AppError, TotpCodeError);
+
+impl From<StoredFileError> for AppError {
+    fn from(err: StoredFileError) -> Self {
+        Self::Validation(err.to_string())
+    }
+}
 
 impl From<PermissionError> for AppError {
     fn from(err: PermissionError) -> Self {
