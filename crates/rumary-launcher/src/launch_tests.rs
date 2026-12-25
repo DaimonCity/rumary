@@ -70,6 +70,10 @@ fn paths(loader: bool) -> LaunchPaths {
     }
 }
 
+fn player() -> Player {
+    Player { name: "Steve_1".into(), uuid: uuid::Uuid::from_u128(1) }
+}
+
 /// Classpath без общего начала путей: остаётся то, что важно для порядка.
 fn classpath(args: &MinecraftLaunchArgs) -> Vec<&str> {
     args.classpath
@@ -84,7 +88,7 @@ fn has_pair(args: &[String], name: &str, value: &str) -> bool {
 
 #[test]
 fn vanilla_runs_through_bootstrap() {
-    let args = build(&game(), None, &paths(false), OsType::Linux).unwrap();
+    let args = build(&game(), None, &paths(false), &player(), OsType::Linux).unwrap();
     assert_eq!(
         classpath(&args),
         [
@@ -101,6 +105,9 @@ fn vanilla_runs_through_bootstrap() {
         args.jvm_args,
         ["-Xmx2G", "-Dloader=vanilla", "-Djava.library.path=/root/natives/1.21.1"]
     );
+    assert!(has_pair(&args.game_args, "--username", "Steve_1"));
+    assert!(has_pair(&args.game_args, "--uuid", "00000000-0000-0000-0000-000000000001"));
+    assert!(has_pair(&args.game_args, "--accessToken", NO_MOJANG_TOKEN));
     assert!(has_pair(&args.game_args, "--gameDir", "/root/instances/foo/low"));
     assert!(has_pair(&args.game_args, "--assetsDir", "/root/assets/1.21.1"));
     assert!(has_pair(&args.game_args, "--assetIndex", "17"));
@@ -112,7 +119,7 @@ fn fabric_library_versions_replace_game_ones() {
     let knot = "net.fabricmc.loader.impl.launch.knot.KnotClient";
     let emu = "-DFabricMcEmu= net.minecraft.client.main.Main ";
     let fabric = loader(knot, &[emu], &[], &["org.ow2.asm:asm:9.7.1", "net.fabricmc:fabric-loader:0.16.10"]);
-    let args = build(&game(), Some(&fabric), &paths(true), OsType::Linux).unwrap();
+    let args = build(&game(), Some(&fabric), &paths(true), &player(), OsType::Linux).unwrap();
     let classpath = classpath(&args);
     assert_eq!(
         classpath[..3],
@@ -146,7 +153,7 @@ fn neoforge_starts_directly_with_its_own_arguments() {
         &["--launchTarget", "forgeclient"],
         &["net.neoforged.fancymodloader:loader:4.0.45"],
     );
-    let args = build(&game(), Some(&neoforge), &paths(true), OsType::Linux).unwrap();
+    let args = build(&game(), Some(&neoforge), &paths(true), &player(), OsType::Linux).unwrap();
     assert_eq!(args.main_class, neoforge.main_class);
     assert!(!args.classpath.contains(BOOTSTRAP_JAR));
     assert!(!args.jvm_args.iter().any(|arg| arg.starts_with("-Dloader=")));
@@ -169,17 +176,17 @@ fn neoforge_starts_directly_with_its_own_arguments() {
 #[test]
 fn bootstrap_is_skipped_without_slf4j() {
     let version = version(vec![library("org.ow2.asm:asm:9.3")]);
-    let args = build(&version, None, &paths(false), OsType::Linux).unwrap();
+    let args = build(&version, None, &paths(false), &player(), OsType::Linux).unwrap();
     assert_eq!(args.main_class, VANILLA_MAIN_CLASS);
     assert!(!args.classpath.contains(BOOTSTRAP_JAR));
 }
 
 #[test]
 fn libraries_and_arguments_depend_on_os() {
-    let args = build(&game(), None, &paths(false), OsType::Windows).unwrap();
+    let args = build(&game(), None, &paths(false), &player(), OsType::Windows).unwrap();
     assert!(args.classpath.contains("natives-windows.jar;"));
     assert!(!args.classpath.contains("natives-linux"));
-    let args = build(&game(), None, &paths(false), OsType::MacOs).unwrap();
+    let args = build(&game(), None, &paths(false), &player(), OsType::MacOs).unwrap();
     assert!(!args.classpath.contains("natives"));
     assert!(args.jvm_args.contains(&"-XstartOnFirstThread".to_string()));
 }
@@ -236,7 +243,7 @@ fn maven_coordinates_become_paths() {
 
 #[test]
 fn command_runs_in_the_build_directory() {
-    let args = build(&game(), None, &paths(false), OsType::Linux).unwrap();
+    let args = build(&game(), None, &paths(false), &player(), OsType::Linux).unwrap();
     let command = java_command(&args);
     assert_eq!(command.get_current_dir(), Some(Path::new("/root/instances/foo/low")));
     let list: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
