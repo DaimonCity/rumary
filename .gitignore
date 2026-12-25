@@ -1,12 +1,11 @@
+/.agents
+/.claude
+/.codex/
+/.idea
 /target
 /.env
-/.idea
-/Cargo.lock
-/.claude
 /frontend/node_modules
 /frontend/dist
 /frontend/*.tsbuildinfo
-/.codex/
-/.agents/
+/server
 /dev.log
-/server/volume/instances/o

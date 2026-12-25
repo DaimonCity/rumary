@@ -9,7 +9,7 @@ use axum::{
 use http::{StatusCode, header};
 use rumary_dto::domain::api::value_object::configuration::ConfigurationId;
 use rumary_dto::impl_new;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::fs::File;
 use tokio_util::io::ReaderStream;
@@ -107,12 +107,96 @@ impl FileResolver for LocalFileResolver {
         let root_path = self.settings_repo.get_instances_dir_path().await?;
 
         let instance = self.instance_repo.get_instance(config.instance_id).await?;
-        let path = root_path
-            .join(instance.dir_name)
-            .join(&config.dir_name)
-            .join(requested_path);
+        let path = resolve_config_file(
+            &root_path,
+            instance.dir_name.as_ref(),
+            config.dir_name.as_ref(),
+            requested_path,
+        )
+        .await?;
 
-        // Тут же можно сделать проверку на Path Traversal (безопасность)
         Ok(FileHandle::LocalV1(path))
+    }
+}
+
+/// Путь к файлу конфигурации, который гарантированно лежит в её папке.
+///
+/// Сначала отсекаем `..` и абсолютные пути, затем сравниваем канонические
+/// пути, чтобы наружу не вывела и символическая ссылка внутри папки. На любое
+/// нарушение отвечаем 404: не подсказываем, что лежит на диске.
+async fn resolve_config_file(
+    root: &Path,
+    instance_dir: &Path,
+    config_dir: &Path,
+    requested: &Path,
+) -> AppResult<PathBuf> {
+    let not_found = || AppError::NotFound("File not found".to_string());
+
+    if ![instance_dir, config_dir, requested]
+        .into_iter()
+        .all(is_plain_relative)
+    {
+        return Err(not_found());
+    }
+
+    let base = tokio::fs::canonicalize(root.join(instance_dir).join(config_dir))
+        .await
+        .map_err(|_| not_found())?;
+    let path = tokio::fs::canonicalize(base.join(requested))
+        .await
+        .map_err(|_| not_found())?;
+
+    let is_file = tokio::fs::metadata(&path)
+        .await
+        .map_err(|_| not_found())?
+        .is_file();
+
+    if !is_file || !path.starts_with(&base) {
+        return Err(not_found());
+    }
+
+    Ok(path)
+}
+
+/// Непустой относительный путь только из обычных имён.
+fn is_plain_relative(path: &Path) -> bool {
+    path.components().next().is_some()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn serves_only_files_inside_configuration_dir() {
+        let root = std::env::temp_dir().join(format!("rumary-files-{}", uuid::Uuid::new_v4()));
+        let config = root.join("smp/low");
+        std::fs::create_dir_all(config.join("mods")).unwrap();
+        std::fs::write(config.join("mods/a.jar"), "ok").unwrap();
+        std::fs::write(root.join("secret"), "secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("secret"), config.join("link")).unwrap();
+
+        let resolve = async |instance: &str, dir: &str, file: &str| {
+            resolve_config_file(&root, instance.as_ref(), dir.as_ref(), file.as_ref()).await
+        };
+
+        assert!(resolve("smp", "low", "mods/a.jar").await.is_ok());
+
+        let absolute = root.join("secret");
+        for file in ["../../secret", "mods/../../../secret", absolute.to_str().unwrap(), "link", "mods", ""] {
+            assert!(
+                matches!(resolve("smp", "low", file).await, Err(AppError::NotFound(_))),
+                "{file:?} must be rejected"
+            );
+        }
+        // dir_name из БД тоже не должен выводить наружу
+        assert!(resolve("smp", "..", "low/mods/a.jar").await.is_err());
+        assert!(resolve("..", "low", "secret").await.is_err());
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

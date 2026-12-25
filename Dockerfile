@@ -1,11 +1,11 @@
-FROM rust:1.90-bookworm AS builder
+FROM rust:1.94-bookworm AS builder
 
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release -p rumary-api
+RUN cargo build --release --locked -p rumary-api
 
 FROM debian:bookworm-slim
 
@@ -16,7 +16,6 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY --from=builder /app/target/release/rumary-api /usr/local/bin/rumary-api
-COPY --from=builder /app/crates/rumary-api/migrations ./migrations
 
 EXPOSE 3000
 

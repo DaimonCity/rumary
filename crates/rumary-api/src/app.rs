@@ -32,6 +32,9 @@ use std::time::Duration;
 /// после админ-операций делает задержку неощутимой.
 const PERMISSION_CACHE_TTL: Duration = Duration::from_secs(60);
 
+/// Миграции встроены в бинарник, чтобы запуск не зависел от текущей папки.
+static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
 pub struct Application {
     config: Arc<Config>,
     state: AppState,
@@ -51,12 +54,8 @@ pub struct Repositories {
     moderation_repo: Arc<dyn ModerationRepository<Error = AppError>>,
 }
 
-impl Application {
-    pub async fn build(config: Config) -> AppResult<Self> {
-        let config = Arc::new(config);
-        let repo = Arc::new(PostgresRepo::connect(config.database.clone()).await?);
-        Self::run_migrations(&repo).await?;
-
+impl Repositories {
+    fn from_postgres(repo: Arc<PostgresRepo>) -> Self {
         let user_repo: Arc<dyn UserRepository<Error = AppError>> = repo.clone();
         let totp_repo: Arc<dyn TotpRepository<Error = AppError>> = repo.clone();
         let configuration_repo: Arc<dyn ConfigurationRepository<Error = AppError>> = repo.clone();
@@ -69,7 +68,7 @@ impl Application {
         let group_dir_repo: Arc<dyn GroupDirectory> = repo.clone();
         let moderation_repo: Arc<dyn ModerationRepository<Error = AppError>> = repo.clone();
 
-        let repository = Repositories {
+        Self {
             user_repo,
             totp_repo,
             configuration_repo,
@@ -81,7 +80,17 @@ impl Application {
             perms_admin_repo,
             group_dir_repo,
             moderation_repo,
-        };
+        }
+    }
+}
+
+impl Application {
+    pub async fn build(config: Config) -> AppResult<Self> {
+        let config = Arc::new(config);
+        let repo = Arc::new(PostgresRepo::connect(config.database.clone()).await?);
+        Self::run_migrations(&repo).await?;
+
+        let repository = Repositories::from_postgres(repo);
 
         let state = Self::build_components(config.as_ref(), repository, config.first_time).await?;
 
@@ -101,8 +110,7 @@ impl Application {
     }
 
     async fn run_migrations(repo: &PostgresRepo) -> AppResult<()> {
-        let migrator = Migrator::new(std::path::Path::new("./crates/rumary-api/migrations")).await?;
-        migrator.run(&repo.get_pool()).await?;
+        MIGRATOR.run(&repo.get_pool()).await?;
         Ok(())
     }
 
@@ -183,4 +191,37 @@ impl Application {
 
         Ok(state)
     }
+}
+
+/// Состояние приложения поверх тестовой БД из `TEST_DATABASE_URL`.
+#[cfg(test)]
+pub(crate) async fn test_state() -> (Arc<AppState>, sqlx::PgPool) {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is required");
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test database");
+    MIGRATOR.run(&pool).await.expect("apply migrations");
+
+    let config = Config {
+        host: String::new(),
+        port: 0,
+        database: crate::config::DatabaseConfig {
+            host: String::new(),
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+            db_name: String::new(),
+        },
+        jwt_secret: "test-jwt-secret-test-jwt-secret-".to_string(),
+        totp_secret: "0123456789abcdef0123456789abcdef".to_string(),
+        access_token_ttl_minutes: 15,
+        refresh_token_ttl_days: 30,
+        ws_ticket_ttl_seconds: 60,
+        secure_cookies: false,
+        first_time: false,
+    };
+    let repositories = Repositories::from_postgres(Arc::new(PostgresRepo::from_pool(pool.clone())));
+    let state = Application::build_components(&config, repositories, false)
+        .await
+        .expect("build application state");
+
+    (Arc::new(state), pool)
 }
