@@ -15,7 +15,8 @@ const USAGE: &str = "\
       Создаёт пару ключей. Закрытый ключ пишет в файл, открытый выводит на экран.
 
   rumary-launcher-builder publish <версия X.Y.Z> <платформа>=<файл>...
-      Подписывает файлы и публикует их в API. Платформа: windows-x86_64, linux-x86_64...
+      Подписывает файлы и публикует их в API. Платформа: windows-x86_64, linux-x86_64,
+      macos-aarch64, macos-x86_64...
 
 Переменные окружения для publish:
   RUMARY_UPDATE_URL            адрес API с выпусками, по умолчанию RUMARY_API_URL

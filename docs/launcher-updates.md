@@ -62,8 +62,8 @@ git tag launcher-v0.2.0
 git push origin launcher-v0.2.0
 ```
 
-GitHub соберёт лаунчер для Windows и Linux, подпишет и опубликует. Версию берут из тега, в `Cargo.toml` её
-менять не нужно. Каждая следующая должна быть больше предыдущей.
+GitHub соберёт лаунчер для Windows, Linux и macOS (Apple Silicon и Intel), подпишет и опубликует. Версию
+берут из тега, в `Cargo.toml` её менять не нужно. Каждая следующая должна быть больше предыдущей.
 
 Проверить сборку без публикации: Actions → Release launcher → Run workflow.
 
@@ -72,9 +72,23 @@ GitHub соберёт лаунчер для Windows и Linux, подпишет �
 
 ```bash
 rumary-launcher-builder publish 0.2.0 linux-x86_64=./rumary-launcher windows-x86_64=./rumary-launcher.exe
+# на Mac: macos-aarch64=./rumary-launcher для Apple Silicon, macos-x86_64=./rumary-launcher для Intel
 ```
 
 Переменные для этой команды показывает запуск без аргументов.
+
+## Первый запуск на macOS
+
+Лаунчер не подписан сертификатом Apple, поэтому скачанный браузером файл система не запустит. Игроку нужно
+один раз выполнить в «Терминале», подставив имя скачанного файла:
+
+```bash
+chmod +x ~/Downloads/rumary-launcher-0.2.0-macos-aarch64
+xattr -d com.apple.quarantine ~/Downloads/rumary-launcher-0.2.0-macos-aarch64
+```
+
+После этого файл открывается двойным щелчком. Обновления лаунчер ставит сам, повторять команды не нужно.
+Нужна macOS 11 или новее. На странице скачивания «macOS (ARM)» — для Apple Silicon, «macOS» — для Intel.
 
 ## Если что-то пошло не так
 
