@@ -13,7 +13,6 @@ semver.workspace = true
 reqwest-retry.workspace = true
 reqwest-middleware.workspace = true
 tokio.workspace = true
-pretty_env_logger.workspace = true
 uuid.workspace = true
 
 aws-lc-rs = "1"
