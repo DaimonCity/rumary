@@ -5006,7 +5006,6 @@ dependencies = [
  "chrono",
  "confy",
  "hex",
- "pretty_env_logger",
  "reqwest",
  "reqwest-middleware",
  "reqwest-retry",

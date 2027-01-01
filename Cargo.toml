@@ -13,7 +13,6 @@ edition = "2024"
 version = "0.1.0"
 
 [workspace.dependencies]
-argon2 = "0.6"
 async-trait = "0.1"
 axum = "0.8"
 bcrypt = "0.19.2"
@@ -30,10 +29,7 @@ thiserror = "2"
 pretty_env_logger = "0.5"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "process", "fs"] }
 tokio-util = { version = "0.7.18", features = ["io"] }
-tower-http = { version = "0.7.0", features = ["trace"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 log = "0.4"
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["serde", "v4"] }
-zip = "8.5.1"
